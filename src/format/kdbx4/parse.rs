@@ -373,9 +373,8 @@ fn parse_inner_header(
             .ok_or(Kdbx4InnerHeaderError::UnexpectedEof)?;
         let entry_length: usize = LittleEndian::read_u32(entry_length) as usize;
 
-        let entry_buffer = data
-            .get((pos + 5)..(pos + 5 + entry_length))
-            .ok_or(Kdbx4InnerHeaderError::UnexpectedEof)?;
+        let entry_buffer =
+            get_slice(data, pos + 5, entry_length).ok_or(Kdbx4InnerHeaderError::UnexpectedEof)?;
 
         pos += 5 + entry_length;
 
@@ -383,7 +382,10 @@ fn parse_inner_header(
             INNER_HEADER_END => break,
 
             INNER_HEADER_RANDOM_STREAM_ID => {
-                inner_random_stream = Some(InnerCipherConfig::try_from(LittleEndian::read_u32(entry_buffer))?);
+                let stream_id = entry_buffer
+                    .get(..4)
+                    .ok_or(Kdbx4InnerHeaderError::UnexpectedEof)?;
+                inner_random_stream = Some(InnerCipherConfig::try_from(LittleEndian::read_u32(stream_id))?);
             }
 
             INNER_HEADER_RANDOM_STREAM_KEY => inner_random_stream_key = Some(entry_buffer.to_vec()),
@@ -427,6 +429,38 @@ fn parse_inner_header(
     };
 
     Ok((header_attachments, inner_header, pos))
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_inner_random_stream_id() {
+        for len in 0..4 {
+            let mut header = vec![INNER_HEADER_RANDOM_STREAM_ID];
+            header.extend_from_slice(&(len as u32).to_le_bytes());
+            header.extend_from_slice(&[0u8; 4][..len]);
+
+            assert!(matches!(
+                parse_inner_header(&header),
+                Err(Kdbx4InnerHeaderError::UnexpectedEof)
+            ));
+        }
+    }
+
+    #[test]
+    fn inner_header_entry_longer_than_the_payload() {
+        let mut header = vec![INNER_HEADER_BINARY_ATTACHMENTS];
+        header.extend_from_slice(&u32::MAX.to_le_bytes());
+        header.extend_from_slice(&[0u8; 16]);
+
+        assert!(matches!(
+            parse_inner_header(&header),
+            Err(Kdbx4InnerHeaderError::UnexpectedEof)
+        ));
+    }
 }
 
 /// Errors that can occur while parsing the KDBX4 inner header

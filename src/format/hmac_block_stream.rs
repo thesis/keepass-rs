@@ -21,9 +21,7 @@ pub(crate) fn read_hmac_block_stream(
         let hmac = data.get(pos..(pos + 32)).ok_or(BlockStreamError::Eof)?;
         let size_bytes = data.get((pos + 32)..(pos + 36)).ok_or(BlockStreamError::Eof)?;
         let size = LittleEndian::read_u32(size_bytes) as usize;
-        let block = data
-            .get((pos + 36)..(pos + 36 + size))
-            .ok_or(BlockStreamError::Eof)?;
+        let block = crate::format::get_slice(data, pos + 36, size).ok_or(BlockStreamError::Eof)?;
 
         // verify block hmac
         let hmac_block_key = get_hmac_block_key(block_index, key);
@@ -125,4 +123,22 @@ pub enum BlockStreamError {
     /// data may be incomplete or corrupted.
     #[error("unexpected end of file")]
     Eof,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_longer_than_the_stream() {
+        let mut stream = vec![0u8; 32];
+        stream.extend_from_slice(&u32::MAX.to_le_bytes());
+        stream.extend_from_slice(&[0u8; 16]);
+
+        let key = GenericArray::default();
+        assert!(matches!(
+            read_hmac_block_stream(&stream, &key),
+            Err(BlockStreamError::Eof)
+        ));
+    }
 }
