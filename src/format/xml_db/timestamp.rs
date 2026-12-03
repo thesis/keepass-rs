@@ -1,6 +1,7 @@
 use base64::{engine::general_purpose as base64_engine, Engine as _};
 use jiff::{civil::DateTime, SignedDuration};
 use serde::{Deserialize, Serialize, Serializer};
+use std::convert::TryInto;
 
 /// The format of an ISO 8601 timestamp in KDBX3 XML.
 const ISO8601_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
@@ -91,11 +92,12 @@ impl<'de> Deserialize<'de> for Timestamp {
                     .decode(t)
                     .map_err(serde::de::Error::custom)?;
 
-                // Cast the decoded base64 Vec into the array expected by i64::from_le_bytes
-                let mut a: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
-                #[allow(clippy::indexing_slicing)] // v is guaranteed to be at least 8 bytes long
-                a.copy_from_slice(&v[0..8]);
-                let ndt = from_base64_seconds(i64::from_le_bytes(a));
+                // The seconds are a little-endian i64. Bytes past the first 8 are ignored.
+                let seconds: [u8; 8] = v
+                    .get(..8)
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| serde::de::Error::custom("Base64 timestamp is shorter than 8 bytes"))?;
+                let ndt = from_base64_seconds(i64::from_le_bytes(seconds));
 
                 Ok(Timestamp::new_base64(ndt))
             }
@@ -150,6 +152,14 @@ mod tests {
         match ts.mode {
             TimestampMode::Base64 => (),
             _ => panic!("Expected Base64 mode"),
+        }
+    }
+
+    #[test]
+    fn test_deserialize_timestamp_base64_too_short() {
+        for ts_str in ["AQID", "AQIDBAUGBw=="] {
+            let res: Result<Timestamp, _> = quick_xml::de::from_str(ts_str);
+            assert!(res.is_err(), "{}", ts_str);
         }
     }
 
