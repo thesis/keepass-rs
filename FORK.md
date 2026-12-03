@@ -34,6 +34,20 @@ database state. Keep this diff minimal and reviewed; track upstream.
 Tests: `tests/transformed_key.rs` (round-trip, wrong-key HMAC rejection, save
 returns a usable key, key bound to the rotating salt).
 
+## Malformed files give errors, not panics
+
+Parsing no longer panics on a header field shorter than the number it
+holds, a length that overflows `usize` on 32-bit targets, a KDB payload
+with too much padding, a Base64 timestamp under 8 bytes, or an entry
+history whose versions carry other UUIDs. Each now gives an error.
+`tests/malformed_headers.rs` opens a fixture truncated at every length
+and with single header bytes changed. These fixes suit upstream and
+touch no fork-only file.
+
+- **`Database::get_kdf_config`** (`src/db/open.rs`): read the KDF
+  parameters from a header without a key and without running the KDF, so
+  a caller can refuse a file whose KDF would cost too much.
+
 ## Timestamps: jiff, not chrono
 
 Every public timestamp is a `jiff::civil::DateTime` here, where upstream
