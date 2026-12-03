@@ -2,7 +2,7 @@ use crate::{
     config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
     crypt::calculate_sha256,
     db::{fields, Database, DatabaseFormatError, DatabaseOpenError, GroupId, Value},
-    format::DatabaseVersion,
+    format::{get_slice, DatabaseVersion},
     key::{DatabaseKey, DatabaseKeyError},
 };
 
@@ -105,9 +105,7 @@ fn parse_groups(
             .map(LittleEndian::read_u32)
             .ok_or(DatabaseOpenError::UnexpectedEof)?;
 
-        let field_value = data
-            .get(6..6 + field_size as usize)
-            .ok_or(DatabaseOpenError::UnexpectedEof)?;
+        let field_value = get_slice(data, 6, field_size as usize).ok_or(DatabaseOpenError::UnexpectedEof)?;
 
         if let Some(expected_field_size) = expected_group_field_size(field_type) {
             if expected_field_size != field_size {
@@ -251,9 +249,7 @@ fn parse_entries(
         let field_size = data.get(2..6).ok_or(DatabaseOpenError::UnexpectedEof)?;
         let field_size = LittleEndian::read_u32(field_size);
 
-        let field_value = data
-            .get(6..6 + field_size as usize)
-            .ok_or(DatabaseOpenError::UnexpectedEof)?;
+        let field_value = get_slice(data, 6, field_size as usize).ok_or(DatabaseOpenError::UnexpectedEof)?;
 
         if let Some(expected_field_size) = expected_entry_field_size(field_type) {
             if expected_field_size != field_size {
@@ -444,7 +440,9 @@ pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, D
         .copied()
         .ok_or(DatabaseOpenError::UnexpectedEof)? as usize;
     let payload = payload_padded
-        .get(..payload_padded.len() - padlen)
+        .len()
+        .checked_sub(padlen)
+        .and_then(|len| payload_padded.get(..len))
         .ok_or(DatabaseOpenError::UnexpectedEof)?;
 
     // Check if we decrypted correctly
@@ -534,4 +532,54 @@ pub enum KdbOpenError {
     /// The database is encrypted with a cipher that is not recognized or supported
     #[error("Invalid fixed cipher ID: {0}")]
     InvalidFixedCipherID(u32),
+}
+
+#[cfg(all(test, feature = "save_kdbx4"))]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod kdb_tests {
+    use super::*;
+    use crate::crypt::ciphers::{AES256Cipher, Cipher};
+
+    /// A KDB file with no groups or entries whose payload decrypts to `plaintext` under `key`.
+    fn kdb_file(plaintext: &[u8], key: &DatabaseKey) -> Vec<u8> {
+        let master_seed = [1u8; 16];
+        let iv = [2u8; 16];
+        let transform_seed = [3u8; 32];
+
+        // A password alone is its own composite key in KDB.
+        let composite_key: [u8; 32] = key.get_key_elements().unwrap()[0].as_slice().try_into().unwrap();
+        let transformed_key = KdfConfig::Aes { rounds: 1 }
+            .get_kdf_seeded(&transform_seed)
+            .transform_key(&GenericArray::from(composite_key))
+            .unwrap();
+        let master_key = calculate_sha256(&[&master_seed, &transformed_key]);
+        let payload = AES256Cipher::new(&master_key, &iv)
+            .unwrap()
+            .encrypt(plaintext)
+            .unwrap();
+
+        let mut file = vec![0x03, 0xd9, 0xa2, 0x9a, 0x65, 0xfb, 0x4b, 0xb5];
+        file.extend_from_slice(&2u32.to_le_bytes()); // flags: AES
+        file.extend_from_slice(&0u32.to_le_bytes()); // subversion
+        file.extend_from_slice(&master_seed);
+        file.extend_from_slice(&iv);
+        file.extend_from_slice(&0u32.to_le_bytes()); // groups
+        file.extend_from_slice(&0u32.to_le_bytes()); // entries
+        file.extend_from_slice(&[0u8; 32]); // contents hash
+        file.extend_from_slice(&transform_seed);
+        file.extend_from_slice(&1u32.to_le_bytes()); // transform rounds
+        file.extend_from_slice(&payload);
+        file
+    }
+
+    #[test]
+    fn padding_longer_than_the_payload() {
+        let key = DatabaseKey::new().with_password("demopass");
+        let file = kdb_file(&[0x05], &key);
+
+        assert!(matches!(
+            parse_kdb(&file, &key),
+            Err(DatabaseOpenError::UnexpectedEof)
+        ));
+    }
 }

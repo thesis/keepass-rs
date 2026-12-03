@@ -4,7 +4,10 @@
 //! file to the parser can reach these paths.
 #![allow(clippy::expect_used, clippy::indexing_slicing)]
 
-use keepass::error::{DatabaseFormatError, DatabaseOpenError, Kdbx4OpenError, Kdbx4OuterHeaderError};
+use keepass::error::{
+    DatabaseFormatError, DatabaseOpenError, Kdbx3OpenError, Kdbx3OuterHeaderError, Kdbx4OpenError,
+    Kdbx4OuterHeaderError,
+};
 use keepass::{Database, DatabaseKey};
 
 /// The 12-byte version header of a KDBX 4.1 file.
@@ -118,5 +121,32 @@ fn variant_dictionary_lengths_longer_than_the_entry() {
             outer_header_error(&file),
             Kdbx4OuterHeaderError::ParseKdfConfig(_)
         ));
+    }
+}
+
+/// The 12-byte version header of a KDBX 3.1 file.
+const KDBX3_VERSION: [u8; 12] = [
+    0x03, 0xd9, 0xa2, 0x9a, 0x67, 0xfb, 0x4b, 0xb5, 0x01, 0x00, 0x03, 0x00,
+];
+
+#[test]
+fn short_numbers_in_kdbx3_header() {
+    // compression id, transform rounds, inner random stream id
+    for entry_type in [3, 6, 10] {
+        let mut file = KDBX3_VERSION.to_vec();
+        file.extend_from_slice(&[entry_type, 0x02, 0x00, 0x01, 0x02]);
+
+        let res = Database::parse(&file, key());
+        assert!(
+            matches!(
+                res,
+                Err(DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(
+                    Kdbx3OpenError::OuterHeader(Kdbx3OuterHeaderError::UnexpectedEof)
+                )))
+            ),
+            "entry type {}: {:?}",
+            entry_type,
+            res
+        );
     }
 }
