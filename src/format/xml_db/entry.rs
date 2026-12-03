@@ -128,17 +128,22 @@ impl Entry {
         if let Some(h) = self.history {
             target.history = Some(crate::db::History { entries: Vec::new() });
 
-            for (i, e) in h.entries.into_iter().enumerate() {
+            // The history lives on this entry, so look its versions up by this entry's ID. The
+            // file gives each version an ID of its own, which need not match.
+            let owner = target.id;
+
+            for (i, mut e) in h.entries.into_iter().enumerate() {
                 let id = EntryId::from_uuid(e.uuid.0);
 
                 let mut he = crate::db::Entry::with_id(id, target.parent);
                 he.history = None; // history entries cannot have their own history
+                e.history = None;
 
                 if let Some(h) = target.history.as_mut() {
                     h.entries.push(he);
                 }
 
-                let historical = EntryMut::new_historical(target.database_mut(), id, Some(i));
+                let historical = EntryMut::new_historical(target.database_mut(), owner, Some(i));
                 e.xml_to_db_handle(historical, attachments, custom_icons, inner_decryptor)?;
             }
         }

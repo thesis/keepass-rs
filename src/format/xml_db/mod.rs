@@ -366,6 +366,48 @@ mod tests {
         assert!(deleted_object.deletion_time.is_some());
     }
 
+    #[test]
+    fn test_history_versions_with_other_uuids() {
+        // Entry 2 keeps three old versions. The first claims a UUID no entry has, the second
+        // claims entry 1's, and the third carries a history of its own.
+        let xml = r#"<KeePassFile>
+            <Meta></Meta>
+            <Root>
+               <Group>
+                   <UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID>
+                   <Name>Root</Name>
+                   <Entry><UUID>AQAAAAAAAAAAAAAAAAAAAA==</UUID></Entry>
+                   <Entry>
+                       <UUID>AgAAAAAAAAAAAAAAAAAAAA==</UUID>
+                       <History>
+                           <Entry><UUID>AwAAAAAAAAAAAAAAAAAAAA==</UUID></Entry>
+                           <Entry><UUID>AQAAAAAAAAAAAAAAAAAAAA==</UUID></Entry>
+                           <Entry>
+                               <UUID>AgAAAAAAAAAAAAAAAAAAAA==</UUID>
+                               <History>
+                                   <Entry><UUID>AgAAAAAAAAAAAAAAAAAAAA==</UUID></Entry>
+                                   <Entry><UUID>AgAAAAAAAAAAAAAAAAAAAA==</UUID></Entry>
+                                   <Entry><UUID>AgAAAAAAAAAAAAAAAAAAAA==</UUID></Entry>
+                                   <Entry><UUID>AgAAAAAAAAAAAAAAAAAAAA==</UUID></Entry>
+                               </History>
+                           </Entry>
+                       </History>
+                   </Entry>
+               </Group>
+            </Root>
+        </KeePassFile>"#;
+        let mut cipher = crate::config::InnerCipherConfig::Plain.get_cipher(&[]).unwrap();
+        let db = parse_xml(xml.as_bytes(), &[], &mut *cipher).unwrap();
+
+        assert_eq!(db.num_entries(), 2);
+
+        let owner =
+            crate::db::EntryId::from_uuid(Uuid::from_bytes([2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let history = db.entries.get(&owner).unwrap().history.as_ref().unwrap();
+        assert_eq!(history.entries.len(), 3);
+        assert!(history.entries.iter().all(|e| e.history.is_none()));
+    }
+
     #[cfg(feature = "save_kdbx4")]
     #[test]
     fn test_serialize_deletion_time_mode() {
