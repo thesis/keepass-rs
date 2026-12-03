@@ -8,6 +8,8 @@ use keepass::error::{
     DatabaseFormatError, DatabaseOpenError, Kdbx3OpenError, Kdbx3OuterHeaderError, Kdbx4OpenError,
     Kdbx4OuterHeaderError,
 };
+use std::convert::TryInto;
+
 use keepass::{Database, DatabaseKey};
 
 /// The 12-byte version header of a KDBX 4.1 file.
@@ -149,4 +151,66 @@ fn short_numbers_in_kdbx3_header() {
             res
         );
     }
+}
+
+/// Where the outer header of a well-formed KDBX4 file ends.
+fn kdbx4_header_end(file: &[u8]) -> usize {
+    let mut pos = KDBX4_VERSION.len();
+    loop {
+        let entry_type = file[pos];
+        let len = u32::from_le_bytes(file[pos + 1..pos + 5].try_into().expect("4 bytes")) as usize;
+        pos += 5 + len;
+        if entry_type == 0 {
+            return pos;
+        }
+    }
+}
+
+/// Opens `file` and reports whether that panicked. Errors are fine.
+fn open_panics(file: &[u8], key: &DatabaseKey) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = Database::parse(file, key.clone());
+    }))
+    .is_err()
+}
+
+/// Truncates a valid file at every length, and changes single bytes of its header, its header
+/// hash and its header HMAC, then opens each with the right password.
+///
+/// The header is parsed in full before its hash is checked, so a changed header reaches every
+/// branch of the parser. Leaving the hash stale keeps a changed KDF parameter from running a
+/// KDF of unbounded cost.
+#[test]
+fn truncated_and_mutated_headers_do_not_panic() {
+    let file = std::fs::read("tests/resources/test_db_kdbx41_features.kdbx").expect("read fixture");
+    let key = DatabaseKey::new().with_password("demopass");
+    assert!(Database::parse(&file, key.clone()).is_ok());
+
+    let mut panics = Vec::new();
+
+    for len in 0..file.len() {
+        if open_panics(&file[..len], &key) {
+            panics.push(format!("prefix of {} bytes", len));
+        }
+    }
+
+    // Entry and value type ids, small lengths, and the bytes either side of a sign or width.
+    let values = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x07, 0x08, 0x0b, 0x0c, 0x0d, 0x18, 0x42, 0x7f, 0x80, 0xff,
+    ];
+    let header_region = kdbx4_header_end(&file) + 64;
+    for pos in 0..header_region {
+        for value in values {
+            if file[pos] == value {
+                continue;
+            }
+            let mut mutated = file.clone();
+            mutated[pos] = value;
+            if open_panics(&mutated, &key) {
+                panics.push(format!("byte {} set to {:#04x}", pos, value));
+            }
+        }
+    }
+
+    assert!(panics.is_empty(), "opening panicked for: {:?}", panics);
 }
