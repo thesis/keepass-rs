@@ -31,6 +31,14 @@ pub const KDBX4_MAJOR_VERSION: u16 = 4;
 
 pub const KDBX4_CURRENT_MINOR_VERSION: u16 = 1;
 
+/// The `len` bytes of `data` that start at `start`, or `None` if `data` is too short.
+///
+/// `len` usually comes from the file. Computing `start + len` up front can overflow where
+/// `usize` is 32 bits wide; slicing twice cannot.
+pub(crate) fn get_slice(data: &[u8], start: usize, len: usize) -> Option<&[u8]> {
+    data.get(start..)?.get(..len)
+}
+
 /// Supported KDB database versions, with the associated
 /// minor version.
 #[derive(Debug, Clone, PartialEq, Eq)]

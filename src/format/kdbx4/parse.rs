@@ -11,7 +11,7 @@ use crate::{
     crypt::{self, ciphers::Cipher},
     db::{Database, DatabaseFormatError, DatabaseOpenError, Value},
     format::{
-        hmac_block_stream,
+        get_slice, hmac_block_stream,
         kdbx4::{
             KDBX4OuterHeader, HEADER_COMMENT, HEADER_COMPRESSION_ID, HEADER_ENCRYPTION_IV, HEADER_END,
             HEADER_KDF_PARAMS, HEADER_MASTER_SEED, HEADER_OUTER_ENCRYPTION_ID, HEADER_PUBLIC_CUSTOM_DATA,
@@ -241,9 +241,8 @@ fn parse_outer_header(data: &[u8]) -> Result<(KDBX4OuterHeader, usize), Kdbx4Out
 
         let entry_length: usize = LittleEndian::read_u32(entry_length) as usize;
 
-        let entry_buffer = data
-            .get((pos + 5)..(pos + 5 + entry_length))
-            .ok_or(Kdbx4OuterHeaderError::UnexpectedEof)?;
+        let entry_buffer =
+            get_slice(data, pos + 5, entry_length).ok_or(Kdbx4OuterHeaderError::UnexpectedEof)?;
 
         pos += 5 + entry_length;
 
@@ -259,7 +258,12 @@ fn parse_outer_header(data: &[u8]) -> Result<(KDBX4OuterHeader, usize), Kdbx4Out
             }
 
             HEADER_COMPRESSION_ID => {
-                compression_config = Some(CompressionConfig::try_from(LittleEndian::read_u32(entry_buffer))?);
+                let compression_id = entry_buffer
+                    .get(..4)
+                    .ok_or(Kdbx4OuterHeaderError::UnexpectedEof)?;
+                compression_config = Some(CompressionConfig::try_from(LittleEndian::read_u32(
+                    compression_id,
+                ))?);
             }
 
             HEADER_MASTER_SEED => master_seed = Some(entry_buffer.to_vec()),

@@ -9,6 +9,7 @@ use std::{
 };
 use thiserror::Error;
 
+use crate::format::get_slice;
 #[cfg(feature = "save_kdbx4")]
 use crate::format::io::WriteLengthTaggedExt;
 
@@ -69,9 +70,7 @@ impl VariantDictionary {
             let key_length = LittleEndian::read_u32(key_length) as usize;
             pos += 4;
 
-            let key = buffer
-                .get(pos..(pos + key_length))
-                .ok_or(VariantDictionaryError::UnexpectedEof)?;
+            let key = get_slice(buffer, pos, key_length).ok_or(VariantDictionaryError::UnexpectedEof)?;
             let key = String::from_utf8_lossy(key).to_string();
             pos += key_length;
 
@@ -81,17 +80,23 @@ impl VariantDictionary {
             let value_length = LittleEndian::read_u32(value_length) as usize;
             pos += 4;
 
-            let value_buffer = buffer
-                .get(pos..(pos + value_length))
-                .ok_or(VariantDictionaryError::UnexpectedEof)?;
+            let value_buffer =
+                get_slice(buffer, pos, value_length).ok_or(VariantDictionaryError::UnexpectedEof)?;
             pos += value_length;
 
+            // The first `len` bytes of a number, which the file may have declared too short.
+            let number = |len: usize| {
+                value_buffer
+                    .get(..len)
+                    .ok_or(VariantDictionaryError::UnexpectedEof)
+            };
+
             let value = match value_type {
-                U32_TYPE_ID => VariantDictionaryValue::UInt32(LittleEndian::read_u32(value_buffer)),
-                U64_TYPE_ID => VariantDictionaryValue::UInt64(LittleEndian::read_u64(value_buffer)),
+                U32_TYPE_ID => VariantDictionaryValue::UInt32(LittleEndian::read_u32(number(4)?)),
+                U64_TYPE_ID => VariantDictionaryValue::UInt64(LittleEndian::read_u64(number(8)?)),
                 BOOL_TYPE_ID => VariantDictionaryValue::Bool(value_buffer != [0]),
-                I32_TYPE_ID => VariantDictionaryValue::Int32(LittleEndian::read_i32(value_buffer)),
-                I64_TYPE_ID => VariantDictionaryValue::Int64(LittleEndian::read_i64(value_buffer)),
+                I32_TYPE_ID => VariantDictionaryValue::Int32(LittleEndian::read_i32(number(4)?)),
+                I64_TYPE_ID => VariantDictionaryValue::Int64(LittleEndian::read_i64(number(8)?)),
                 STR_TYPE_ID => {
                     VariantDictionaryValue::String(String::from_utf8_lossy(value_buffer).to_string())
                 }
