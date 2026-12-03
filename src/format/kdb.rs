@@ -387,6 +387,14 @@ fn parse_entries(
     Ok(())
 }
 
+/// Read the KDF parameters from the header, without a key.
+pub(crate) fn get_kdf_config(data: &[u8]) -> Result<KdfConfig, DatabaseOpenError> {
+    let header = KDBHeader::try_from(data)?;
+    Ok(KdfConfig::Aes {
+        rounds: u64::from(header.transform_rounds),
+    })
+}
+
 pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, DatabaseOpenError> {
     let header = KDBHeader::try_from(data)?;
     let version = DatabaseVersion::KDB(header.subversion as u16);

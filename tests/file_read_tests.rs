@@ -8,7 +8,7 @@
 )]
 mod file_read_tests {
     use keepass::{
-        config::DatabaseVersion,
+        config::{DatabaseVersion, KdfConfig},
         db::{CustomDataValue, Database, DatabaseOpenError, GroupRef},
         DatabaseKey,
     };
@@ -535,6 +535,46 @@ mod file_read_tests {
         let path = Path::new("tests/resources/test_db_kdbx4_with_password_argon2.kdbx");
         let version = Database::get_version(&mut File::open(path)?)?;
         assert_eq!(version.to_string(), "KDBX4.0");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_get_kdf_config() -> Result<(), DatabaseOpenError> {
+        let path = Path::new("tests/resources/test_db_kdbx41_features.kdbx");
+        let kdf_config = Database::get_kdf_config(&mut File::open(path)?)?;
+        assert_eq!(kdf_config, KdfConfig::Aes { rounds: 100 });
+
+        let path = Path::new("tests/resources/test_db_kdbx4_with_password_argon2id.kdbx");
+        let kdf_config = Database::get_kdf_config(&mut File::open(path)?)?;
+        assert!(matches!(
+            kdf_config,
+            KdfConfig::Argon2id {
+                iterations: 1,
+                memory: 1048576,
+                parallelism: 2,
+                ..
+            }
+        ));
+
+        // A file may ask for any amount of memory. Reading the request must not try to grant it.
+        let mut file = std::fs::read(path)?;
+        let memory = 1048576u64.to_le_bytes();
+        let at = file.windows(8).position(|w| w == memory).unwrap();
+        file[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let kdf_config = Database::get_kdf_config(&mut file.as_slice())?;
+        assert!(matches!(kdf_config, KdfConfig::Argon2id { memory: u64::MAX, .. }));
+
+        let path = Path::new("tests/resources/test_db_with_password.kdbx");
+        let kdf_config = Database::get_kdf_config(&mut File::open(path)?)?;
+        assert!(matches!(kdf_config, KdfConfig::Aes { .. }));
+
+        let path = Path::new("tests/resources/test_db_kdb_with_password.kdb");
+        let kdf_config = Database::get_kdf_config(&mut File::open(path)?)?;
+        assert!(matches!(kdf_config, KdfConfig::Aes { .. }));
+
+        let path = Path::new("tests/resources/broken_random_data.kdbx");
+        assert!(Database::get_kdf_config(&mut File::open(path)?).is_err());
 
         Ok(())
     }

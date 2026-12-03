@@ -210,6 +210,13 @@ fn decrypt_kdbx4_inner(
     ))
 }
 
+/// Read the KDF parameters from the outer header, without a key.
+pub(crate) fn get_kdf_config(data: &[u8]) -> Result<KdfConfig, DatabaseOpenError> {
+    let (outer_header, _) = parse_outer_header(data)
+        .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::OuterHeader(e))))?;
+    Ok(outer_header.kdf_config)
+}
+
 fn parse_outer_header(data: &[u8]) -> Result<(KDBX4OuterHeader, usize), Kdbx4OuterHeaderError> {
     // skip over the version header
     let mut pos = DatabaseVersion::get_version_header_size();

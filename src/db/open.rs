@@ -1,12 +1,12 @@
 use thiserror::Error;
 
 use crate::{
-    config::DatabaseVersion,
+    config::{DatabaseVersion, KdfConfig},
     db::Database,
     format::{
-        kdb::parse_kdb,
-        kdbx3::{decrypt_kdbx3, parse_kdbx3},
-        kdbx4::{decrypt_kdbx4, parse_kdbx4, parse_kdbx4_capturing, parse_kdbx4_with_transformed_key},
+        kdb::{self, parse_kdb},
+        kdbx3::{self, decrypt_kdbx3, parse_kdbx3},
+        kdbx4::{self, decrypt_kdbx4, parse_kdbx4, parse_kdbx4_capturing, parse_kdbx4_with_transformed_key},
         DatabaseVersionParseError,
     },
     DatabaseKey, TransformedKey,
@@ -56,6 +56,24 @@ impl Database {
         source.read_exact(&mut data)?;
         let version = DatabaseVersion::parse(data.as_ref())?;
         Ok(version)
+    }
+
+    /// Get the KDF parameters of a database without a key, and without running the KDF
+    ///
+    /// Opening a database runs the KDF its header names, at whatever cost the header sets. A
+    /// caller that opens files from elsewhere can read the parameters first and refuse a file
+    /// whose KDF would take too long or use too much memory. Nothing authenticates the header
+    /// until a key is checked against it, so the parameters are only what the file claims.
+    pub fn get_kdf_config(source: &mut dyn std::io::Read) -> Result<KdfConfig, DatabaseOpenError> {
+        let mut data = Vec::new();
+        source.read_to_end(&mut data)?;
+
+        match DatabaseVersion::parse(data.as_ref())? {
+            DatabaseVersion::KDB(_) => kdb::get_kdf_config(&data),
+            DatabaseVersion::KDB2(_) => Err(DatabaseOpenError::UnsupportedVersion),
+            DatabaseVersion::KDB3(_) => kdbx3::get_kdf_config(&data),
+            DatabaseVersion::KDB4(_) => kdbx4::get_kdf_config(&data),
+        }
     }
 
     /// Like [`Database::open`], but for KDBX4 also return the post-KDF

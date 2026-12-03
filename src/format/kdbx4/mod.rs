@@ -12,7 +12,7 @@ pub(crate) use crate::format::kdbx4::dump::{
     dump_kdbx4, dump_kdbx4_capturing, dump_kdbx4_with_transformed_key,
 };
 pub(crate) use crate::format::kdbx4::parse::{
-    decrypt_kdbx4, parse_kdbx4, parse_kdbx4_capturing, parse_kdbx4_with_transformed_key,
+    decrypt_kdbx4, get_kdf_config, parse_kdbx4, parse_kdbx4_capturing, parse_kdbx4_with_transformed_key,
 };
 
 pub use crate::format::kdbx4::parse::{Kdbx4InnerHeaderError, Kdbx4OpenError, Kdbx4OuterHeaderError};
