@@ -48,6 +48,42 @@ touch no fork-only file.
   parameters from a header without a key and without running the KDF, so
   a caller can refuse a file whose KDF would cost too much.
 
+## Cancellable open with a transformed key
+
+- **`Database::open_with_transformed_key_cancellable`** (`src/db/open.rs`):
+  `open_with_transformed_key` with a `proceed: &dyn Fn() -> bool` check.
+  The open consults it at least once per megabyte of each stage that
+  scales with the file: reading the source, checking the HMAC block
+  stream (inside a block too, so one large block is checked in pieces),
+  decrypting, decompressing, copying each attachment out of the inner
+  header, the XML parse (which reads through a reader that fails once
+  `proceed` says stop), and wiping the buffers. Once `proceed` returns
+  false the open stops at that point and fails with the new
+  `DatabaseOpenError::Cancelled`. A caller uses it to drop an open whose
+  reason went away mid-way, such as a password manager that locks while
+  a save reads its file back.
+- **`src/cancel.rs`** (new): the `Cancel` check, the chunk size, the
+  reader the XML parse reads through, and a chunked wipe.
+- **The KDBX4 decrypt path** (`src/format/kdbx4/parse.rs`) is restructured
+  into bounded steps with the libraries' own primitives: HMAC per piece
+  of a block, CBC `decrypt_blocks` and ChaCha20 `apply_keystream` in
+  place per megabyte with the PKCS #7 padding stripped from the last
+  block, and `GzDecoder` read a megabyte at a time into a buffer sized
+  from the gzip trailer. The format logic is unchanged, and every
+  existing open runs the same steps with a check that never cancels.
+- **Wiping**: on every exit, the cancellable open zeroes the decrypted
+  payload, the decompressed payload and the inner stream key. The other
+  KDBX4 opens share that code and zero the same buffers, though they
+  still pass the XML on as a copy that is not zeroed. In the cancellable
+  open the attachments move into the `Database` instead of being cloned,
+  and the XML is parsed where it sits.
+
+Largest work between two consultations, measured in release on a
+database with a 64 MiB attachment (`longest_gap_between_consultations`):
+about 4 to 6 ms, a megabyte of HMAC-SHA-256. After the last consultation
+the parsed XML becomes a `Database` (about 5 ms for 200 entries; it grows
+with the entries, not with attachments). Tests: `tests/cancel_open.rs`.
+
 ## Timestamps: jiff, not chrono
 
 Every public timestamp is a `jiff::civil::DateTime` here, where upstream
