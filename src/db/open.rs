@@ -1,3 +1,5 @@
+use std::io::Read;
+
 use thiserror::Error;
 
 use crate::{
@@ -6,7 +8,10 @@ use crate::{
     format::{
         kdb::{self, parse_kdb},
         kdbx3::{self, decrypt_kdbx3, parse_kdbx3},
-        kdbx4::{self, decrypt_kdbx4, parse_kdbx4, parse_kdbx4_capturing, parse_kdbx4_with_transformed_key},
+        kdbx4::{
+            self, decrypt_kdbx4, parse_kdbx4, parse_kdbx4_capturing, parse_kdbx4_with_transformed_key,
+            parse_kdbx4_with_transformed_key_cancellable,
+        },
         DatabaseVersionParseError,
     },
     DatabaseKey, TransformedKey,
@@ -115,6 +120,43 @@ impl Database {
             _ => Err(DatabaseOpenError::UnsupportedVersion),
         }
     }
+
+    /// Like [`Database::open_with_transformed_key`], but stoppable: the
+    /// open calls `proceed` between bounded pieces of work and, once it
+    /// returns false, stops and fails with [`DatabaseOpenError::Cancelled`].
+    ///
+    /// Each stage consults `proceed` at least once per megabyte it works
+    /// through: reading `source`, checking the HMAC block stream,
+    /// decrypting, decompressing, and the XML parse, which reads its input
+    /// through a reader that fails once `proceed` says stop. Turning the
+    /// parsed XML into a [`Database`] is not interrupted.
+    ///
+    /// The buffers the open holds plaintext or keys in (the decrypted and
+    /// decompressed payload, the inner stream key) are wiped before it
+    /// returns, whatever it returns.
+    pub fn open_with_transformed_key_cancellable(
+        source: &mut dyn std::io::Read,
+        transformed_key: &TransformedKey,
+        proceed: &dyn Fn() -> bool,
+    ) -> Result<Database, DatabaseOpenError> {
+        let mut data = Vec::new();
+        loop {
+            if !proceed() {
+                return Err(DatabaseOpenError::Cancelled);
+            }
+            let read = std::io::Read::take(&mut *source, crate::cancel::CHUNK as u64).read_to_end(&mut data)?;
+            if read == 0 {
+                break;
+            }
+        }
+
+        match DatabaseVersion::parse(data.as_ref())? {
+            DatabaseVersion::KDB4(_) => {
+                parse_kdbx4_with_transformed_key_cancellable(data.as_ref(), transformed_key.as_bytes(), proceed)
+            }
+            _ => Err(DatabaseOpenError::UnsupportedVersion),
+        }
+    }
 }
 
 /// Errors that can occur when opening a database
@@ -152,6 +194,11 @@ pub enum DatabaseOpenError {
     /// Secure-memory allocation for the captured transformed key failed
     #[error(transparent)]
     SecureMemory(#[from] shrouded::ShroudError),
+
+    /// The caller's `proceed` check returned false during a cancellable
+    /// open, such as [`Database::open_with_transformed_key_cancellable`]
+    #[error("Open cancelled")]
+    Cancelled,
 }
 
 /// Format-specific database parsing errors

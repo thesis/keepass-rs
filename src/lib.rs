@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![recursion_limit = "1024"]
 
+mod cancel;
 mod compression;
 pub mod config;
 pub(crate) mod crypt;
