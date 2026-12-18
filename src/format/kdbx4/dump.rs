@@ -16,7 +16,6 @@ use crate::{
             INNER_HEADER_RANDOM_STREAM_KEY,
         },
         variant_dictionary::VariantDictionary,
-        DatabaseVersion,
     },
     key::DatabaseKey,
 };
@@ -93,8 +92,8 @@ fn dump_kdbx4_inner(
     key_source: Kdbx4DumpKeySource<'_>,
     writer: &mut dyn Write,
 ) -> Result<Zeroizing<[u8; 32]>, DatabaseSaveError> {
-    if !matches!(db.config.version, DatabaseVersion::KDB4(1)) {
-        return Err(DatabaseSaveError::UnsupportedVersion);
+    if db.config.version != crate::CURRENT_TARGET_DATABASE_VERSION {
+        return Err(DatabaseSaveError::UnsupportedVersion(db.config.version.clone()));
     }
 
     // generate encryption keys and seeds on the fly when saving
