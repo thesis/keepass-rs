@@ -190,7 +190,7 @@ fn database_with_history() -> (Database, EntryId) {
 #[test]
 fn new_objects_have_all_timestamps() {
     let (db, id) = database_with_history();
-    let db = common::save_then_open(&db, DatabaseKey::new().with_password(common::DEMO_PASSWORD));
+    let db = common::save_then_open(&db, DatabaseKey::new().with_password(common::demo_password()));
 
     let entry = db.entry(id).unwrap();
     let history_item = entry.historical(0).unwrap();
@@ -209,7 +209,7 @@ fn new_objects_have_all_timestamps() {
 #[test_with::executable(keepassxc-cli)]
 fn keepassxc_cli_merges_copies_of_our_vault_without_conflicts() {
     let (db, _) = database_with_history();
-    let bytes = common::save_to_vec(&db, DatabaseKey::new().with_password(common::DEMO_PASSWORD));
+    let bytes = common::save_to_vec(&db, DatabaseKey::new().with_password(common::demo_password()));
 
     let dir = tempfile::tempdir().expect("tempdir");
     let target = dir.path().join("target.kdbx");
@@ -231,7 +231,7 @@ fn keepassxc_cli_merges_copies_of_our_vault_without_conflicts() {
     // unlock the source more than a second after the target, so that a timestamp filled in at
     // parse time differs between the two copies
     let stdin = child.stdin.as_mut().unwrap();
-    let password = format!("{}\n", common::DEMO_PASSWORD);
+    let password = format!("{}\n", common::demo_password());
     stdin
         .write_all(password.as_bytes())
         .expect("write target password");

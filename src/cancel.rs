@@ -178,7 +178,10 @@ mod tests {
 
         let mut bytes = Vec::new();
         let captured = db
-            .save_capturing_key(&mut bytes, DatabaseKey::new().with_password("test"))
+            .save_capturing_key(
+                &mut bytes,
+                DatabaseKey::new().with_password(&crate::test_credentials::new_password()),
+            )
             .unwrap();
         let (key, _, _) = captured.into_parts();
         (bytes, key)

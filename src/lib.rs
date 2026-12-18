@@ -10,6 +10,8 @@ pub mod error;
 pub(crate) mod format;
 
 mod key;
+#[cfg(test)]
+mod test_credentials;
 mod transformed_key;
 
 pub use self::db::Database;

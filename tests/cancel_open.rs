@@ -13,6 +13,8 @@ use keepass::config::{CompressionConfig, DatabaseConfig, KdfConfig, OuterCipherC
 use keepass::db::{fields, DatabaseOpenError, Value};
 use keepass::{Database, DatabaseKey, TransformedKey};
 
+mod common;
+
 /// Bytes that do not compress.
 fn incompressible(len: usize) -> Vec<u8> {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
@@ -54,7 +56,10 @@ fn saved(
 
     let mut bytes = Vec::new();
     let captured = db
-        .save_capturing_key(&mut bytes, DatabaseKey::new().with_password("test"))
+        .save_capturing_key(
+            &mut bytes,
+            DatabaseKey::new().with_password(&common::new_password()),
+        )
         .unwrap();
     let (key, _, _) = captured.into_parts();
     (bytes, key)
