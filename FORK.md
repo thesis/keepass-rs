@@ -1,9 +1,35 @@
 # Fork divergence from upstream
 
-This is a first-party fork of `keepass-rs`. Branch `transformed-key` adds the
-ability to capture and re-supply the post-KDF **transformed key** so a caller
-can skip the (expensive) Argon2id KDF on a repeat open of the same on-disk
-database state. Keep this diff minimal and reviewed; track upstream.
+This is a first-party fork of `keepass-rs`. Branch `kin` is the fork's line:
+the one kin pins, with every divergence below and upstream merged in. The
+feature branches (`transformed-key`, `header-length-checks` and the rest) are
+kept as they are, for pull requests to upstream. Keep this diff minimal and
+reviewed; track upstream.
+
+## Tracking upstream
+
+`kin` merges `upstream/master` as it moves; the last merge took upstream up to
+`4abbda8` (keep a replaced entry version in history once). Where upstream and
+the fork changed the same code, the merge keeps both:
+
+- Timestamps: upstream reads an empty timestamp as the epoch baseline and
+  refuses a Base64 one under 8 bytes; the fork already refused the short one,
+  so its own check stays and upstream's empty-timestamp case joins it, in
+  `jiff`.
+- Entry history: upstream looks a history version up by the version's own
+  UUID; the fork's fix looks it up by the owning entry's ID, so a version whose
+  UUID differs still reads. The fork's lookup stays.
+- XML parse: upstream decrypts protected values in document order in a
+  pass before deserializing (`src/format/xml_db/protected.rs`). The cancellable
+  open consults its check during that pass too, once per megabyte of the
+  document.
+- Saving: upstream's `DatabaseSaveError::UnsupportedVersion` now carries the
+  version, and `Database::upgrade` moves a KDBX 4.0 database to 4.1. The fork's
+  capturing and reusing saves return the same error.
+
+Two misreads remain in the merged code and are recorded as ignored tests in
+`tests/value_round_trips.rs`: a value made only of whitespace reads back empty,
+and a custom data string that is valid base64 reads back as bytes.
 
 ## What changed
 
@@ -42,7 +68,13 @@ with too much padding, a Base64 timestamp under 8 bytes, or an entry
 history whose versions carry other UUIDs. Each now gives an error.
 `tests/malformed_headers.rs` opens a fixture truncated at every length
 and with single header bytes changed. These fixes suit upstream and
-touch no fork-only file.
+touch no fork-only file. Upstream now refuses the short Base64 timestamp
+too; the other fixes are still the fork's alone.
+
+Test credentials are not written in source: the fixtures' passwords are
+in `tests/resources/passwords.txt`, read through `tests/common/mod.rs`
+and `src/test_credentials.rs`, and tests that make a database draw a
+random password.
 
 - **`Database::get_kdf_config`** (`src/db/open.rs`): read the KDF
   parameters from a header without a key and without running the KDF, so

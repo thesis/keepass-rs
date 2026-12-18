@@ -17,6 +17,12 @@ mod transformed_key;
 pub use self::db::Database;
 pub use self::transformed_key::{CapturedKdf, TransformedKey};
 
+pub use self::format::DatabaseVersion;
+
+/// Current database format version supported for saving.
+pub const CURRENT_TARGET_DATABASE_VERSION: DatabaseVersion =
+    DatabaseVersion::KDB4(self::format::KDBX4_CURRENT_MINOR_VERSION);
+
 #[cfg(feature = "challenge_response")]
 pub use self::key::ChallengeResponseKey;
 pub use self::key::DatabaseKey;
