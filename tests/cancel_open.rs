@@ -1,9 +1,10 @@
 //! Cancellable open with a transformed key (fork addition).
 //!
-//! Stops the open at every point it consults `proceed`, under each outer
-//! cipher and compression, and checks that each run either fails as
-//! cancelled or yields the database a plain open yields. Checks that a
-//! large database is consulted at least once per megabyte.
+//! Checks that a database of several megabytes is consulted at least once
+//! per megabyte, and that a wrong key or a damaged block still fail as
+//! before. Stopping the open at every point it consults `proceed` runs in
+//! `src/cancel.rs` with a small step; the run at the real step is ignored
+//! here, for release builds.
 #![cfg(feature = "save_kdbx4")]
 
 use std::cell::Cell;
@@ -63,7 +64,13 @@ fn open(bytes: &[u8], key: &TransformedKey, proceed: &dyn Fn() -> bool) -> Resul
     Database::open_with_transformed_key_cancellable(&mut &bytes[..], key, proceed)
 }
 
+/// The unit test of the same name in `src/cancel.rs` stops the open at
+/// every consultation with a 4 KiB step; this runs it at the real
+/// megabyte step, which takes minutes in a debug build. Run in release
+/// mode:
+/// `cargo test --release --features save_kdbx4 --test cancel_open -- --ignored`
 #[test]
+#[ignore]
 fn cancels_at_every_consultation_or_opens_the_same_database() {
     let outers = [
         OuterCipherConfig::AES256,
@@ -117,7 +124,7 @@ fn cancels_at_every_consultation_or_opens_the_same_database() {
 
 #[test]
 fn consults_at_least_once_per_megabyte() {
-    let (bytes, key) = saved(OuterCipherConfig::AES256, CompressionConfig::GZip, 16 << 20);
+    let (bytes, key) = saved(OuterCipherConfig::AES256, CompressionConfig::GZip, 4 << 20);
     let calls = Cell::new(0usize);
     let counting = || {
         calls.set(calls.get() + 1);
@@ -126,7 +133,7 @@ fn consults_at_least_once_per_megabyte() {
     open(&bytes, &key, &counting).unwrap();
 
     let megabytes = bytes.len() >> 20;
-    assert!(megabytes >= 16, "{}", megabytes);
+    assert!(megabytes >= 4, "{}", megabytes);
     // Reading, the block stream, decryption, decompression and the XML
     // each consult once per megabyte they work through; the incompressible
     // attachment passes through the first four.

@@ -15,7 +15,13 @@ use zeroize::{Zeroize, Zeroizing};
 
 /// The most bytes an open works through between two consultations of
 /// `proceed`, in each stage.
+#[cfg(not(test))]
 pub(crate) const CHUNK: usize = 1 << 20;
+
+/// The crate's unit tests use a small step, so that a small database
+/// spans several steps of every stage and an instrumented run stays fast.
+#[cfg(test)]
+pub(crate) const CHUNK: usize = 4 << 10;
 
 /// An open's `proceed` check, and whether it has returned false.
 pub(crate) struct Cancel<'a> {
@@ -124,5 +130,118 @@ impl Read for CancellableSlice<'_, '_> {
         }
         self.consume(n);
         Ok(n)
+    }
+}
+
+#[cfg(all(test, feature = "save_kdbx4"))]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::config::{CompressionConfig, DatabaseConfig, KdfConfig, OuterCipherConfig};
+    use crate::db::{fields, Database, DatabaseOpenError, Value};
+    use crate::{DatabaseKey, TransformedKey};
+
+    /// A database whose file spans several [`CHUNK`]s in every stage of
+    /// the open: entries with history and protected fields, and an
+    /// attachment of bytes that do not compress.
+    fn saved(outer: OuterCipherConfig, compression: CompressionConfig) -> (Vec<u8>, TransformedKey) {
+        let config = DatabaseConfig {
+            outer_cipher_config: outer,
+            compression_config: compression,
+            kdf_config: KdfConfig::Aes { rounds: 10 },
+            ..Default::default()
+        };
+        let mut db = Database::with_config(config);
+        for n in 0..10 {
+            let mut root = db.root_mut();
+            let mut entry = root.add_entry();
+            entry.edit(|e| {
+                e.set_unprotected(fields::TITLE, format!("entry {}", n));
+                e.set_protected(fields::PASSWORD, format!("secret {}", n));
+                // Enough text for the XML to span several steps too.
+                e.set_unprotected(fields::NOTES, "note ".repeat(100));
+            });
+            entry.edit_tracking(|e| e.set_unprotected(fields::URL, "https://example.com"));
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let attachment: Vec<u8> = (0..3 * CHUNK)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        db.root_mut()
+            .add_entry()
+            .add_attachment("blob.bin", Value::protected(attachment));
+
+        let mut bytes = Vec::new();
+        let captured = db
+            .save_capturing_key(&mut bytes, DatabaseKey::new().with_password("test"))
+            .unwrap();
+        let (key, _, _) = captured.into_parts();
+        (bytes, key)
+    }
+
+    /// Stops the open at every consultation in turn, under each outer
+    /// cipher and compression. Every run either fails as cancelled, after
+    /// exactly the consultation that said stop, or opens the database a
+    /// plain open gives. With the small test step, that covers the first,
+    /// middle and last consultation of every stage.
+    #[test]
+    fn cancels_at_every_consultation_or_opens_the_same_database() {
+        let outers = [
+            OuterCipherConfig::AES256,
+            OuterCipherConfig::Twofish,
+            OuterCipherConfig::ChaCha20,
+        ];
+        for outer in outers {
+            for compression in [CompressionConfig::None, CompressionConfig::GZip] {
+                let what = format!("{:?} {:?}", outer, compression);
+                let (bytes, key) = saved(outer.clone(), compression);
+                let expected = Database::open_with_transformed_key(&mut &bytes[..], &key).unwrap();
+                let open = |proceed: &dyn Fn() -> bool| {
+                    Database::open_with_transformed_key_cancellable(&mut &bytes[..], &key, proceed)
+                };
+
+                let calls = Cell::new(0usize);
+                let counting = || {
+                    calls.set(calls.get() + 1);
+                    true
+                };
+                assert_eq!(open(&counting).unwrap(), expected, "{}", what);
+                let total = calls.get();
+                // Reading, the blocks, decryption, decompression, the
+                // attachment's copy, the XML and the wipe each take
+                // several steps.
+                assert!(total > 20, "{}: {} consultations", what, total);
+
+                for allowed in 0..=total {
+                    calls.set(0);
+                    let proceed = || {
+                        calls.set(calls.get() + 1);
+                        calls.get() <= allowed
+                    };
+                    match open(&proceed) {
+                        Err(DatabaseOpenError::Cancelled) => {
+                            assert!(
+                                allowed < total,
+                                "{}: cancelled with {} of {}",
+                                what,
+                                allowed,
+                                total
+                            );
+                            assert_eq!(calls.get(), allowed + 1, "{}", what);
+                        }
+                        Ok(db) => {
+                            assert_eq!(allowed, total, "{}: opened with {} of {}", what, allowed, total);
+                            assert_eq!(db, expected, "{}", what);
+                        }
+                        Err(e) => panic!("{}: {} of {}: {}", what, allowed, total, e),
+                    }
+                }
+            }
+        }
     }
 }
