@@ -278,11 +278,15 @@ mod key_tests {
 
     #[test]
     fn test_key() -> Result<(), DatabaseKeyError> {
-        let ke = DatabaseKey::new().with_password("asdf").get_key_elements()?;
+        let password = crate::test_credentials::new_password();
+        // A key file that is neither 32 bytes, nor 64 hex digits, nor XML.
+        let bare_key_file = crate::test_credentials::new_bytes(13);
+
+        let ke = DatabaseKey::new().with_password(&password).get_key_elements()?;
         assert_eq!(ke.len(), 1);
 
         let ke = DatabaseKey::new()
-            .with_keyfile(&mut "bare-key-file".as_bytes())?
+            .with_keyfile(&mut bare_key_file.as_slice())?
             .get_key_elements()?;
         assert_eq!(ke.len(), 1);
 
@@ -292,8 +296,8 @@ mod key_tests {
         assert_eq!(ke.len(), 1);
 
         let ke = DatabaseKey::new()
-            .with_password("asdf")
-            .with_keyfile(&mut "bare-key-file".as_bytes())?
+            .with_password(&password)
+            .with_keyfile(&mut bare_key_file.as_slice())?
             .get_key_elements()?;
         assert_eq!(ke.len(), 2);
 

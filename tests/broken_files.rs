@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{combo_by_label, fast_combo, DEMO_PASSWORD};
+use common::{combo_by_label, demo_password, fast_combo};
 use keepass::error::{DatabaseKeyError, DatabaseOpenError, DatabaseVersionParseError};
 use keepass::{Database, DatabaseKey};
 
@@ -129,7 +129,7 @@ fn mutation_data_after_end() {
 #[test]
 fn mutation_wrong_password() {
     let (blob, _key) = baseline_blob();
-    let wrong = DatabaseKey::new().with_password("not-the-password");
+    let wrong = DatabaseKey::new().with_password(&common::new_password());
     let res = Database::open(&mut &blob[..], wrong);
     assert!(
         matches!(res, Err(DatabaseOpenError::Key(DatabaseKeyError::IncorrectKey))),
@@ -144,10 +144,9 @@ fn mutation_keyfile_mismatch() {
     let db = combo.minimal_database();
     let bytes = common::save_to_vec(&db, combo.get_key());
 
-    let mut wrong_keyfile = vec![0u8; 32];
-    wrong_keyfile[0] = 0xAA;
+    let wrong_keyfile = common::new_bytes(32);
     let wrong = DatabaseKey::new()
-        .with_password(DEMO_PASSWORD)
+        .with_password(demo_password())
         .with_keyfile(&mut std::io::Cursor::new(wrong_keyfile))
         .expect("keyfile parse");
 

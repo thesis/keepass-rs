@@ -15,10 +15,10 @@
 
 use keepass::{Database, DatabaseKey};
 
-const PASSWORD: &str = "demopass";
+mod common;
 
 fn key() -> DatabaseKey {
-    DatabaseKey::new().with_password(PASSWORD)
+    DatabaseKey::new().with_password(common::demo_password())
 }
 
 fn build_db_with_tagged_entry_and_group(entry_tags: Vec<String>, group_tags: Vec<String>) -> Database {
@@ -102,8 +102,11 @@ fn reader_accepts_comma_delimited_entry_tags() {
     // This test verifies that with the centralized splitter, ','-delimited
     // tags (as produced by older KeePassXC writers) still parse correctly.
     let path = std::path::Path::new("tests/resources/test_db_kdbx4_with_password_aes.kdbx");
-    let db =
-        Database::open(&mut std::fs::File::open(path).expect("open fixture"), key()).expect("parse fixture");
+    let db = Database::open(
+        &mut std::fs::File::open(path).expect("open fixture"),
+        common::fixture_key("test_db_kdbx4_with_password_aes.kdbx"),
+    )
+    .expect("parse fixture");
 
     let root = db.root();
     let entry = root.entry_by_name("ASDF").expect("entry from fixture");
@@ -121,8 +124,11 @@ fn reader_accepts_semicolon_delimited_group_tags() {
     // `;`-delimited (`a;b;c`). The centralized splitter must keep that
     // working.
     let path = std::path::Path::new("tests/resources/test_db_kdbx41_with_password_aes.kdbx");
-    let db =
-        Database::open(&mut std::fs::File::open(path).expect("open fixture"), key()).expect("parse fixture");
+    let db = Database::open(
+        &mut std::fs::File::open(path).expect("open fixture"),
+        common::fixture_key("test_db_kdbx41_with_password_aes.kdbx"),
+    )
+    .expect("parse fixture");
 
     let root = db.root();
     let group = root.group_by_name("Group with tags").expect("group from fixture");

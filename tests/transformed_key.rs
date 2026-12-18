@@ -9,8 +9,10 @@
 
 use keepass::{CapturedKdf, Database, DatabaseKey, TransformedKey};
 
+mod common;
+
 fn key() -> DatabaseKey {
-    DatabaseKey::new().with_password("correct horse battery staple")
+    DatabaseKey::new().with_password(common::demo_password())
 }
 
 /// A freshly-saved KDBX4 database with `entries` empty entries.
@@ -192,7 +194,8 @@ fn fast_save_rejects_wrong_length_seed() {
                 actual: 16
             }
         ),
-        "a wrong-length seed must be rejected before writing, got: {err}"
+        "a wrong-length seed must be rejected before writing, got: {:?}",
+        err
     );
 }
 
@@ -220,12 +223,11 @@ fn fast_save_with_challenge_response() {
 
     // A deterministic local challenge stands in for hardware: response =
     // HMAC-SHA1(secret, challenge), with the KDF seed as the challenge.
+    let secret = common::new_hex_secret(20);
     let cr_key = || {
         DatabaseKey::new()
-            .with_password("pw")
-            .with_challenge_response_key(ChallengeResponseKey::LocalChallenge(
-                "0102030405060708090a0b0c0d0e0f1011121314".to_string(),
-            ))
+            .with_password(common::demo_password())
+            .with_challenge_response_key(ChallengeResponseKey::LocalChallenge(secret.clone()))
     };
 
     let mut db = Database::new();

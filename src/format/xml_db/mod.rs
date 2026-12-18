@@ -36,6 +36,22 @@ pub fn parse_xml(
     inner_decryptor: &mut dyn Cipher,
 ) -> Result<crate::db::Database, ParseXmlError> {
     let kdbx: KeePassFile = quick_xml::de::from_reader(data)?;
+    Ok(kdbx.xml_to_db(inner_decryptor, header_attachments.to_vec())?)
+}
+
+/// [`parse_xml`], with the parser reading `data` through a reader that
+/// consults `cancel` before each [`CHUNK`](crate::cancel::CHUNK) and fails
+/// once it says stop. The caller tells a cancel from a fault by asking
+/// `cancel`. It takes the attachments by value, so they move into the
+/// database without a copy.
+pub(crate) fn parse_xml_cancellable(
+    data: &[u8],
+    header_attachments: Vec<Value<Vec<u8>>>,
+    inner_decryptor: &mut dyn Cipher,
+    cancel: &crate::cancel::Cancel<'_>,
+) -> Result<crate::db::Database, ParseXmlError> {
+    let reader = crate::cancel::CancellableSlice::new(data, cancel);
+    let kdbx: KeePassFile = quick_xml::de::from_reader(reader)?;
     Ok(kdbx.xml_to_db(inner_decryptor, header_attachments)?)
 }
 
@@ -98,18 +114,18 @@ impl KeePassFile {
     fn xml_to_db(
         mut self,
         inner_decryptor: &mut dyn Cipher,
-        header_attachments: &[Value<Vec<u8>>],
+        header_attachments: Vec<Value<Vec<u8>>>,
     ) -> Result<crate::db::Database, UnprotectError> {
         let mut db = crate::db::Database::new_with_root_id(GroupId::from_uuid(self.root.group.uuid.0));
 
         let mut attachments = HashMap::new();
 
         // convert header attachments (KDBX4-style) to database attachments
-        for (i, header_attachment) in header_attachments.iter().enumerate() {
+        for (i, header_attachment) in header_attachments.into_iter().enumerate() {
             let attachment = crate::db::Attachment {
                 id: crate::db::AttachmentId::new(i),
                 entries: HashSet::new(),
-                data: header_attachment.clone(),
+                data: header_attachment,
             };
             attachments.insert(attachment.id, attachment);
         }

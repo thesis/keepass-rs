@@ -81,7 +81,9 @@ mod database_tests {
     fn test_xml() -> Result<(), DatabaseOpenError> {
         let xml = Database::get_xml(
             &mut File::open("tests/resources/test_db_with_password.kdbx")?,
-            DatabaseKey::new().with_password("demopass"),
+            DatabaseKey::new().with_password(&crate::test_credentials::fixture_password(
+                "test_db_with_password.kdbx",
+            )),
         )?;
 
         assert!(xml.len() > 100);
@@ -91,15 +93,19 @@ mod database_tests {
 
     #[test]
     fn test_open_invalid_version_header_size() {
-        assert!(Database::parse(&[], DatabaseKey::new().with_password("testing")).is_err());
+        assert!(Database::parse(
+            &[],
+            DatabaseKey::new().with_password(&crate::test_credentials::new_password())
+        )
+        .is_err());
         assert!(Database::parse(
             &[0, 0, 0, 0, 0, 0, 0, 0],
-            DatabaseKey::new().with_password("testing")
+            DatabaseKey::new().with_password(&crate::test_credentials::new_password())
         )
         .is_err());
         assert!(Database::parse(
             &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            DatabaseKey::new().with_password("testing")
+            DatabaseKey::new().with_password(&crate::test_credentials::new_password())
         )
         .is_err());
     }
@@ -120,13 +126,14 @@ mod database_tests {
         db.root_mut().add_entry();
 
         let mut buffer = Vec::new();
+        let password = crate::test_credentials::new_password();
 
-        db.save(&mut buffer, DatabaseKey::new().with_password("testing"))
+        db.save(&mut buffer, DatabaseKey::new().with_password(&password))
             .unwrap();
 
         let db_loaded = Database::open(
             &mut buffer.as_slice(),
-            DatabaseKey::new().with_password("testing"),
+            DatabaseKey::new().with_password(&password),
         )
         .unwrap();
 

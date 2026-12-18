@@ -13,6 +13,7 @@ pub(crate) use crate::format::kdbx4::dump::{
 };
 pub(crate) use crate::format::kdbx4::parse::{
     decrypt_kdbx4, get_kdf_config, parse_kdbx4, parse_kdbx4_capturing, parse_kdbx4_with_transformed_key,
+    parse_kdbx4_with_transformed_key_cancellable,
 };
 
 pub use crate::format::kdbx4::parse::{Kdbx4InnerHeaderError, Kdbx4OpenError, Kdbx4OuterHeaderError};
@@ -97,9 +98,9 @@ mod kdbx4_tests {
 
         let db_key = DatabaseKey::new()
             .with_password(&password)
-            .with_challenge_response_key(crate::key::ChallengeResponseKey::LocalChallenge(
-                "0102030405060708090a0b0c0d0e0f1011121314".to_string(),
-            ));
+            .with_challenge_response_key(crate::key::ChallengeResponseKey::LocalChallenge(hex::encode(
+                crate::test_credentials::new_bytes(20),
+            )));
 
         let mut encrypted_db = Vec::new();
         dump_kdbx4(&db, &db_key, &mut encrypted_db).unwrap();
@@ -207,7 +208,7 @@ mod kdbx4_tests {
             e.add_attachment("file2.txt", Value::unprotected(vec![0x04, 0x03, 0x02, 0x01]));
         });
 
-        let db_key = DatabaseKey::new().with_password("test");
+        let db_key = DatabaseKey::new().with_password(&crate::test_credentials::new_password());
 
         let mut encrypted_db = Vec::new();
         dump_kdbx4(&db, &db_key, &mut encrypted_db).unwrap();
@@ -274,7 +275,7 @@ mod kdbx4_tests {
             g.set_icon_custom_new(vec![0x04, 0x03, 0x02, 0x01]);
         });
 
-        let db_key = DatabaseKey::new().with_password("test");
+        let db_key = DatabaseKey::new().with_password(&crate::test_credentials::new_password());
 
         let mut encrypted_db = Vec::new();
         dump_kdbx4(&db, &db_key, &mut encrypted_db).unwrap();

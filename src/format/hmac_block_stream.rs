@@ -1,18 +1,27 @@
 use byteorder::{ByteOrder, LittleEndian};
 use hex_literal::hex;
+use hmac::{Hmac, KeyInit, Mac};
 use hybrid_array::{typenum::U64, Array as GenericArray};
+use sha2::Sha256;
 use thiserror::Error;
+
+use crate::cancel::{Cancel, Cancelled, CHUNK};
 
 pub const HMAC_KEY_END: [u8; 1] = hex!("01");
 
-/// Read from a HMAC block stream into a raw buffer
+/// Read from a HMAC block stream into a raw buffer.
+///
+/// `cancel` is consulted before each [`CHUNK`] of a block is MAC-checked
+/// and copied out, so a single large block is checked in pieces too.
 pub(crate) fn read_hmac_block_stream(
     data: &[u8],
     key: &GenericArray<u8, U64>,
+    cancel: &Cancel<'_>,
 ) -> Result<Vec<u8>, BlockStreamError> {
     // keepassxc src/streams/HmacBlockStream.cpp
 
-    let mut out = Vec::new();
+    // The blocks' data is shorter than the stream, so this never grows.
+    let mut out = Vec::with_capacity(data.len());
 
     let mut pos = 0;
     let mut block_index: u64 = 0;
@@ -29,11 +38,20 @@ pub(crate) fn read_hmac_block_stream(
         LittleEndian::write_u64(&mut block_index_buf, block_index);
 
         #[allow(clippy::expect_used)] // Block stream key is always correctly sized, so this can't fail
-        if hmac
-            != crate::crypt::calculate_hmac(&[&block_index_buf, size_bytes, block], &hmac_block_key)
-                .expect("Block stream key always correctly sized")
-                .as_slice()
-        {
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&hmac_block_key)
+            .expect("Block stream key always correctly sized");
+        mac.update(&block_index_buf);
+        mac.update(size_bytes);
+        let copied_from = out.len();
+        for piece in block.chunks(CHUNK) {
+            cancel
+                .checkpoint()
+                .map_err(|Cancelled| BlockStreamError::Cancelled)?;
+            mac.update(piece);
+            out.extend_from_slice(piece);
+        }
+        if hmac != mac.finalize().into_bytes().as_slice() {
+            out.truncate(copied_from);
             return Err(BlockStreamError::BlockHashMismatch { block_index });
         }
 
@@ -43,8 +61,6 @@ pub(crate) fn read_hmac_block_stream(
         if size == 0 {
             break;
         }
-
-        out.extend_from_slice(block);
     }
 
     Ok(out)
@@ -123,6 +139,10 @@ pub enum BlockStreamError {
     /// data may be incomplete or corrupted.
     #[error("unexpected end of file")]
     Eof,
+
+    /// The caller cancelled the open while the blocks were being read.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 #[cfg(test)]
@@ -137,7 +157,7 @@ mod tests {
 
         let key = GenericArray::default();
         assert!(matches!(
-            read_hmac_block_stream(&stream, &key),
+            read_hmac_block_stream(&stream, &key, &Cancel::never()),
             Err(BlockStreamError::Eof)
         ));
     }

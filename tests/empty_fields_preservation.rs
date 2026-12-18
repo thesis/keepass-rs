@@ -7,7 +7,7 @@
 
 mod common;
 
-use crate::common::{save_then_open, DEMO_PASSWORD};
+use crate::common::{demo_password, save_then_open};
 use keepass::{db::fields, Database, DatabaseKey};
 
 const ENTRY_TITLE: &str = "DemoEntry";
@@ -15,7 +15,7 @@ const ENTRY_TITLE: &str = "DemoEntry";
 #[test]
 fn empty_entry_fields_should_survive_round_trip() {
     let db = create_database_with_empty_fields();
-    let key = DatabaseKey::new().with_password(DEMO_PASSWORD);
+    let key = DatabaseKey::new().with_password(demo_password());
 
     // Write database to byte array and read it
     let actual = save_then_open(&db, key);
@@ -33,7 +33,7 @@ fn empty_entry_fields_should_survive_round_trip() {
 #[test]
 fn empty_default_fields_should_not_be_added_after_round_trip() {
     let db = create_database_without_empty_fields();
-    let key = DatabaseKey::new().with_password(DEMO_PASSWORD);
+    let key = DatabaseKey::new().with_password(demo_password());
 
     // Write database to byte array and read it
     let actual = save_then_open(&db, key);
