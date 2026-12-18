@@ -192,7 +192,8 @@ fn fast_save_rejects_wrong_length_seed() {
                 actual: 16
             }
         ),
-        "a wrong-length seed must be rejected before writing, got: {err}"
+        "a wrong-length seed must be rejected before writing, got: {:?}",
+        err
     );
 }
 
