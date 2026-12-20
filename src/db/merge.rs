@@ -4,13 +4,17 @@
 //! types in this module describe what a merge changed, via the returned
 //! [`MergeLog`].
 
-use std::{collections::HashSet, ops::Deref};
+use std::collections::{HashMap, HashSet};
 
 use jiff::civil::DateTime;
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::{
-    db::{CustomIconId, Entry, EntryId, Group, GroupId, GroupRef, History, MoveGroupError, Times},
+    db::{
+        Attachment, AttachmentId, CustomIconId, Entry, EntryId, Group, GroupId, GroupRef, History,
+        MoveGroupError, Times,
+    },
     Database,
 };
 
@@ -38,6 +42,30 @@ pub enum MergeEventTarget {
     Group(GroupId),
     /// A custom icon, identified by its UUID.
     Icon(CustomIconId),
+    /// A piece of database metadata.
+    Meta(MetaField),
+    /// The record of a deleted object, identified by the UUID of the deleted object.
+    DeletedObject(Uuid),
+}
+
+/// A piece of database metadata that a merge can change, see [`MergeEventTarget::Meta`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MetaField {
+    /// The database name.
+    DatabaseName,
+    /// The database description.
+    DatabaseDescription,
+    /// The default username for new entries.
+    DefaultUsername,
+    /// The database color.
+    Color,
+    /// The recycle bin group and whether the recycle bin is enabled.
+    RecycleBin,
+    /// The group containing entry templates.
+    EntryTemplatesGroup,
+    /// A database-wide custom data item, identified by its key.
+    CustomData(String),
 }
 
 /// A single change applied to the destination database during a merge.
@@ -79,6 +107,8 @@ impl Database {
         let mut log = MergeLog::default();
         merge_icons(self, other, &mut log)?;
         merge_groups(self, other, &mut log)?;
+        merge_meta(self, other, &mut log);
+        merge_deleted_objects(self, other, &mut log);
 
         Ok(log)
     }
@@ -369,10 +399,90 @@ fn merge_groups(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog
     Ok(())
 }
 
+/// Attachment IDs belong to one database, so an entry taken from the source database has to
+/// be pointed at attachments in the destination before it goes there.
+///
+/// Each source attachment is brought over once per merge: to an attachment in the destination
+/// that holds the same data, or else to a copy of it. Data several source entries share stays
+/// shared.
+struct AttachmentImport<'a> {
+    source_db: &'a Database,
+    imported: HashMap<AttachmentId, AttachmentId>,
+    /// Copies made in the destination, so the ones nothing ends up using can go again.
+    copied: Vec<AttachmentId>,
+}
+
+impl<'a> AttachmentImport<'a> {
+    fn new(source_db: &'a Database) -> Self {
+        AttachmentImport {
+            source_db,
+            imported: HashMap::new(),
+            copied: Vec::new(),
+        }
+    }
+
+    fn import_id(&mut self, dest_db: &mut Database, source_id: AttachmentId) -> Option<AttachmentId> {
+        if let Some(&dest_id) = self.imported.get(&source_id) {
+            return Some(dest_id);
+        }
+        let source = self.source_db.attachments.get(&source_id)?;
+        let dest_id = match dest_db.attachments.values().find(|a| a.data == source.data) {
+            Some(existing) => existing.id,
+            None => {
+                let id = AttachmentId::next_free(dest_db);
+                dest_db.attachments.insert(
+                    id,
+                    Attachment {
+                        id,
+                        entries: HashSet::new(),
+                        data: source.data.clone(),
+                    },
+                );
+                self.copied.push(id);
+                id
+            }
+        };
+        self.imported.insert(source_id, dest_id);
+        Some(dest_id)
+    }
+
+    /// A copy of a source entry, and of its history, pointing at attachments in the destination.
+    fn import_entry(&mut self, dest_db: &mut Database, source: &Entry) -> Entry {
+        let mut entry = source.clone();
+        self.import_attachments(dest_db, &mut entry);
+        if let Some(history) = entry.history.as_mut() {
+            for version in &mut history.entries {
+                self.import_attachments(dest_db, version);
+            }
+        }
+        entry
+    }
+
+    fn import_attachments(&mut self, dest_db: &mut Database, entry: &mut Entry) {
+        let names: Vec<(String, AttachmentId)> = entry.attachments.drain().collect();
+        for (name, source_id) in names {
+            // an attachment missing from the source database has no data to bring over
+            if let Some(dest_id) = self.import_id(dest_db, source_id) {
+                entry.attachments.insert(name, dest_id);
+            }
+        }
+    }
+
+    /// Remove the copies that no entry ended up using.
+    fn drop_unused(&self, dest_db: &mut Database) {
+        for id in &self.copied {
+            if dest_db.attachments.get(id).is_some_and(|a| a.entries.is_empty()) {
+                dest_db.attachments.remove(id);
+            }
+        }
+    }
+}
+
 /// Merge entries from `source` into `dest`, appending to a log of the merge process.
 fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog) -> Result<(), MergeError> {
     let dest_entries = dest_db.entries.keys().cloned().collect::<HashSet<_>>();
     let source_entries = source_db.entries.keys().cloned().collect::<HashSet<_>>();
+    let mut attachments = AttachmentImport::new(source_db);
 
     // Handle entries that exist only in source and might need to be added.
     for &id in source_entries.difference(&dest_entries) {
@@ -414,20 +524,28 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
 
         let parent_id = source_entry.parent().id();
 
-        let Some(mut parent) = dest_db.group_mut(parent_id) else {
+        if !dest_db.groups.contains_key(&parent_id) {
             log.warnings.push(format!(
                 "Cannot add entry {} because its parent group {} does not exist in the destination database.",
                 id, parent_id,
             ));
             continue;
-        };
+        }
+
+        let imported = attachments.import_entry(dest_db, &source_entry);
+
+        #[allow(clippy::expect_used)] // the parent group exists, checked above
+        let mut parent = dest_db.group_mut(parent_id).expect("parent group exists");
 
         #[allow(clippy::expect_used)] // id was selected from source_entries.difference(dest_entries)
         let mut entry = parent
             .add_entry_with_id(id)
             .expect("entry to be (re-)added should not exist yet");
 
-        *entry = source_entry.deref().clone();
+        *entry = imported;
+
+        let attachment_ids = dest_db.entry_attachment_ids(id);
+        dest_db.sync_attachment_refs(id, attachment_ids);
 
         log.events.push(MergeEvent {
             target: MergeEventTarget::Entry(id),
@@ -467,13 +585,16 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
     // Handle entries that exist in both source and destination.
     for &id in dest_entries.intersection(&source_entries) {
         #[allow(clippy::unwrap_used)] // id is guaranteed to exist in both dest and source
-        let mut dest_entry = dest_db.entry_mut(id).unwrap();
+        let source_entry = attachments.import_entry(dest_db, &source_db.entry(id).unwrap());
+
+        // what the entry refers to before the merge, to let go of what it no longer uses
+        let mut attachment_ids = dest_db.entry_attachment_ids(id);
 
         #[allow(clippy::unwrap_used)] // id is guaranteed to exist in both dest and source
-        let source_entry = source_db.entry(id).unwrap();
+        let mut dest_entry = dest_db.entry_mut(id).unwrap();
 
         let dest_parent_id = dest_entry.as_ref().parent().id();
-        let source_parent_id = source_entry.parent().id();
+        let source_parent_id = source_entry.parent;
 
         // has the entry moved?
         if dest_parent_id != source_parent_id {
@@ -555,14 +676,8 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
             .or(source_entry.times.location_changed);
 
         if source_last_modification > dest_last_modification {
-            // add the previous dest entry to history if it has diverged
-            if let Some(last_history_entry) = merged_history.entries.first() {
-                if have_entries_diverged(&dest_entry, last_history_entry) {
-                    let mut dest_entry_for_history = dest_entry.deref().clone();
-                    dest_entry_for_history.history = None;
-                    merged_history.add_entry(dest_entry_for_history);
-                }
-            }
+            // Preserve the replaced destination version in history.
+            insert_into_history(&mut merged_history, &dest_entry, log)?;
 
             // The source entry is more recent than the destination entry. Replace dest with source.
             dest_entry.times.last_modification = source_entry.times.last_modification;
@@ -577,47 +692,61 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
             dest_entry.background_color = source_entry.background_color.clone();
             dest_entry.override_url = source_entry.override_url.clone();
             dest_entry.quality_check = source_entry.quality_check;
+            dest_entry.attachments = source_entry.attachments.clone();
 
-            // TODO: attachments and custom_icons_id
+            // TODO: custom_icons_id
 
             log.events.push(MergeEvent {
                 target: MergeEventTarget::Entry(id),
                 event_type: MergeEventType::Updated,
             });
         } else {
-            // The destination entry is more recent. Keep it, but file the source's version
-            // in its history, as KeePassXC does: when both sides changed the entry, that
-            // version is the only record of the source's change.
-            let mut source_version = source_entry.clone();
-            source_version.history = None;
-            // a move files a version with the same timestamp and contents, in the old location
-            let already_filed = merged_history.entries.iter().any(|version| {
-                version.times.last_modification == source_version.times.last_modification
-                    && !have_entry_contents_diverged(version, &source_version)
-            });
-            if !already_filed {
-                let versions_before = merged_history.entries.len();
-                merged_history = merge_history(
-                    &merged_history,
-                    &History {
-                        entries: vec![source_version],
-                    },
-                    log,
-                )?;
-                if merged_history.entries.len() > versions_before {
-                    log.events.push(MergeEvent {
-                        target: MergeEventTarget::Entry(id),
-                        event_type: MergeEventType::Updated,
-                    });
-                }
+            // The destination entry is more recent. Keep it, and record the source's version in
+            // history (as KeePassXC does) so concurrent edits are not lost.
+            if insert_into_history(&mut merged_history, &source_entry, log)? {
+                log.events.push(MergeEvent {
+                    target: MergeEventTarget::Entry(id),
+                    event_type: MergeEventType::Updated,
+                });
             }
         }
 
         dest_entry.history = Some(merged_history);
         dest_entry.times.location_changed = merged_location_timestamp;
+
+        attachment_ids.extend(dest_db.entry_attachment_ids(id));
+        dest_db.sync_attachment_refs(id, attachment_ids);
     }
 
+    attachments.drop_unused(dest_db);
+
     Ok(())
+}
+
+/// Insert `entry` into `history` in modification-time order unless an entry with the same
+/// modification time and contents is already present (ignoring location, since a move keeps
+/// the same timestamp and contents). Returns `true` if the entry was added.
+fn insert_into_history(history: &mut History, entry: &Entry, log: &mut MergeLog) -> Result<bool, MergeError> {
+    let already_present = history.entries.iter().any(|existing| {
+        existing.times.last_modification == entry.times.last_modification
+            && !have_entry_contents_diverged(existing, entry)
+    });
+    if already_present {
+        return Ok(false);
+    }
+
+    let mut snapshot = entry.clone();
+    snapshot.history = None;
+
+    let len_before = history.entries.len();
+    *history = merge_history(
+        history,
+        &History {
+            entries: vec![snapshot],
+        },
+        log,
+    )?;
+    Ok(history.entries.len() > len_before)
 }
 
 /// Merge two histories together, returning the merged history.
@@ -818,6 +947,180 @@ fn merge_icons(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog)
     Ok(())
 }
 
+/// Merge the database metadata from `source` into `dest`.
+///
+/// Every value that has its own change timestamp is taken from `source` when that timestamp is
+/// newer. The color only has the settings timestamp. Custom data items are merged one by one, by
+/// their own modification times where available. Custom icons are handled by `merge_icons`.
+fn merge_meta(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog) {
+    let source = &source_db.meta;
+    let mut updated = Vec::new();
+
+    let dest = &mut dest_db.meta;
+    let source_settings_newer = source.settings_changed > dest.settings_changed;
+
+    if source_settings_newer {
+        if dest.color != source.color {
+            dest.color = source.color.clone();
+            updated.push(MetaField::Color);
+        }
+        dest.settings_changed = source.settings_changed;
+    }
+
+    if source.database_name_changed > dest.database_name_changed {
+        if dest.database_name != source.database_name {
+            dest.database_name = source.database_name.clone();
+            updated.push(MetaField::DatabaseName);
+        }
+        dest.database_name_changed = source.database_name_changed;
+    }
+
+    if source.database_description_changed > dest.database_description_changed {
+        if dest.database_description != source.database_description {
+            dest.database_description = source.database_description.clone();
+            updated.push(MetaField::DatabaseDescription);
+        }
+        dest.database_description_changed = source.database_description_changed;
+    }
+
+    if source.default_username_changed > dest.default_username_changed {
+        if dest.default_username != source.default_username {
+            dest.default_username = source.default_username.clone();
+            updated.push(MetaField::DefaultUsername);
+        }
+        dest.default_username_changed = source.default_username_changed;
+    }
+
+    // Only point at a group that exists after the merge, preferring the newer side's choice.
+    let dest_groups = &dest_db.groups;
+    let pick_group = |preferred: Option<Uuid>, alternative: Option<Uuid>| {
+        let exists =
+            |uuid: Option<Uuid>| uuid.is_some_and(|uuid| dest_groups.contains_key(&GroupId::from_uuid(uuid)));
+        if !exists(preferred) && exists(alternative) {
+            alternative
+        } else {
+            preferred
+        }
+    };
+
+    let dest = &mut dest_db.meta;
+
+    if source.recyclebin_changed > dest.recyclebin_changed {
+        let recyclebin_uuid = pick_group(source.recyclebin_uuid, dest.recyclebin_uuid);
+        if dest.recyclebin_uuid != recyclebin_uuid || dest.recyclebin_enabled != source.recyclebin_enabled {
+            dest.recyclebin_uuid = recyclebin_uuid;
+            dest.recyclebin_enabled = source.recyclebin_enabled;
+            updated.push(MetaField::RecycleBin);
+        }
+        dest.recyclebin_changed = source.recyclebin_changed;
+    }
+
+    if source.entry_templates_group_changed > dest.entry_templates_group_changed {
+        let entry_templates_group = pick_group(source.entry_templates_group, dest.entry_templates_group);
+        if dest.entry_templates_group != entry_templates_group {
+            dest.entry_templates_group = entry_templates_group;
+            updated.push(MetaField::EntryTemplatesGroup);
+        }
+        dest.entry_templates_group_changed = source.entry_templates_group_changed;
+    }
+
+    let mut keys: Vec<&String> = source.custom_data.keys().collect();
+    keys.sort();
+    for key in keys {
+        #[allow(clippy::unwrap_used)] // key was taken from source.custom_data
+        let source_item = source.custom_data.get(key).unwrap();
+
+        let take_source = match dest.custom_data.get(key) {
+            None => true,
+            Some(dest_item) if dest_item == source_item => false,
+            Some(dest_item) => match (
+                dest_item.last_modification_time,
+                source_item.last_modification_time,
+            ) {
+                (Some(dest_time), Some(source_time)) => source_time > dest_time,
+                // a destination item with a timestamp was written by a newer program - keep it
+                (Some(_), None) => false,
+                (None, Some(_)) => true,
+                (None, None) => source_settings_newer,
+            },
+        };
+
+        if take_source {
+            dest.custom_data.insert(key.clone(), source_item.clone());
+            updated.push(MetaField::CustomData(key.clone()));
+        }
+    }
+
+    log.events.extend(updated.into_iter().map(|field| MergeEvent {
+        target: MergeEventTarget::Meta(field),
+        event_type: MergeEventType::Updated,
+    }));
+}
+
+/// Merge the records of deleted objects from `source` into `dest`.
+///
+/// This runs after everything else was merged. Records are kept for objects that are not in the
+/// merged database, so that a later merge with a third copy still knows about the deletion. For an
+/// object deleted on both sides, the earlier deletion time is kept, like KeePassXC does. Records for
+/// objects that are still in the merged database, because they were changed after being deleted,
+/// are dropped.
+fn merge_deleted_objects(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog) {
+    let present: HashSet<Uuid> = dest_db
+        .entries
+        .keys()
+        .map(|id| id.uuid())
+        .chain(dest_db.groups.keys().map(|id| id.uuid()))
+        .chain(dest_db.custom_icons.keys().map(|id| id.uuid()))
+        .collect();
+
+    let mut dropped: Vec<Uuid> = dest_db
+        .deleted_objects
+        .keys()
+        .filter(|uuid| present.contains(uuid))
+        .copied()
+        .collect();
+    dropped.sort();
+    for uuid in dropped {
+        dest_db.deleted_objects.remove(&uuid);
+        log.events.push(MergeEvent {
+            target: MergeEventTarget::DeletedObject(uuid),
+            event_type: MergeEventType::Deleted,
+        });
+    }
+
+    let mut uuids: Vec<&Uuid> = source_db.deleted_objects.keys().collect();
+    uuids.sort();
+    for uuid in uuids {
+        if present.contains(uuid) {
+            continue;
+        }
+
+        #[allow(clippy::unwrap_used)] // uuid was taken from source_db.deleted_objects
+        let source_time = *source_db.deleted_objects.get(uuid).unwrap();
+
+        let event_type = match dest_db.deleted_objects.get(uuid) {
+            None => MergeEventType::Created,
+            Some(dest_time) if is_earlier(source_time, *dest_time) => MergeEventType::Updated,
+            Some(_) => continue,
+        };
+
+        dest_db.deleted_objects.insert(*uuid, source_time);
+        log.events.push(MergeEvent {
+            target: MergeEventTarget::DeletedObject(*uuid),
+            event_type,
+        });
+    }
+}
+
+/// Whether deletion time `a` is known and earlier than `b`, or `b` is unknown.
+fn is_earlier(a: Option<DateTime>, b: Option<DateTime>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a < b,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
 fn have_groups_diverged(a: &Group, b: &Group) -> bool {
     let new_times = Times::default();
 
@@ -864,7 +1167,8 @@ fn have_entry_contents_diverged(a: &Entry, b: &Entry) -> bool {
 mod merge_tests {
     use uuid::uuid;
 
-    use crate::db::{fields, EntryId, GroupId, History, Times};
+    use super::{MergeEventTarget, MergeEventType, MergeLog, MetaField};
+    use crate::db::{fields, CustomDataItem, CustomDataValue, EntryId, GroupId, History, Times};
     use crate::Database;
 
     const ROOT_GROUP_ID: GroupId = GroupId::from_uuid(uuid!("00000000-0000-0000-0000-000000000001"));
@@ -2588,5 +2892,325 @@ mod merge_tests {
 
         let icon = destination_db.custom_icon(icon_id).unwrap();
         assert_eq!(icon.data, vec![5, 6, 7, 8]);
+    }
+
+    /// A fixed point in time, `secs` seconds after the epoch.
+    fn at(secs: i64) -> jiff::civil::DateTime {
+        jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::from_second(secs).unwrap())
+    }
+
+    fn meta_events(log: &MergeLog) -> Vec<MetaField> {
+        log.events
+            .iter()
+            .filter_map(|e| match &e.target {
+                MergeEventTarget::Meta(field) => Some(field.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn custom_data_item(value: &str, last_modification_time: Option<jiff::civil::DateTime>) -> CustomDataItem {
+        CustomDataItem {
+            value: Some(CustomDataValue::String(value.to_string())),
+            last_modification_time,
+        }
+    }
+
+    /// Metadata that was changed more recently in source is taken, and merging again changes
+    /// nothing.
+    #[test]
+    fn test_meta_newer_in_source() {
+        let mut destination_db = create_test_database();
+        destination_db.meta.database_name = Some("old name".to_string());
+        destination_db.meta.database_name_changed = Some(at(1_000));
+        destination_db.meta.database_description_changed = Some(at(1_000));
+        destination_db.meta.default_username_changed = Some(at(1_000));
+        destination_db.meta.settings_changed = Some(at(1_000));
+
+        let mut source_db = destination_db.clone();
+        source_db.meta.database_name = Some("new name".to_string());
+        source_db.meta.database_name_changed = Some(at(2_000));
+        source_db.meta.database_description = Some("new description".to_string());
+        source_db.meta.database_description_changed = Some(at(2_000));
+        source_db.meta.default_username = Some("jdoe".to_string());
+        source_db.meta.default_username_changed = Some(at(2_000));
+        source_db.meta.color = Some("#FF0000".parse().unwrap());
+        source_db.meta.settings_changed = Some(at(2_000));
+
+        let merge_result = destination_db.merge(&source_db).unwrap();
+        assert_eq!(merge_result.warnings.len(), 0);
+        assert_eq!(
+            meta_events(&merge_result),
+            vec![
+                MetaField::Color,
+                MetaField::DatabaseName,
+                MetaField::DatabaseDescription,
+                MetaField::DefaultUsername,
+            ]
+        );
+        assert_eq!(destination_db.meta, source_db.meta);
+
+        let merge_result = destination_db.merge(&source_db).unwrap();
+        assert_eq!(merge_result.events.len(), 0);
+        assert_eq!(destination_db.meta, source_db.meta);
+    }
+
+    /// Metadata that was changed more recently in destination is kept.
+    #[test]
+    fn test_meta_newer_in_destination() {
+        let mut destination_db = create_test_database();
+        destination_db.meta.database_name = Some("new name".to_string());
+        destination_db.meta.database_name_changed = Some(at(2_000));
+        destination_db.meta.color = Some("#00FF00".parse().unwrap());
+        destination_db.meta.settings_changed = Some(at(2_000));
+
+        let mut source_db = destination_db.clone();
+        source_db.meta.database_name = Some("old name".to_string());
+        source_db.meta.database_name_changed = Some(at(1_000));
+        source_db.meta.color = Some("#FF0000".parse().unwrap());
+        source_db.meta.settings_changed = Some(at(1_000));
+
+        let expected_meta = destination_db.meta.clone();
+
+        let merge_result = destination_db.merge(&source_db).unwrap();
+        assert_eq!(merge_result.warnings.len(), 0);
+        assert_eq!(merge_result.events.len(), 0);
+        assert_eq!(destination_db.meta, expected_meta);
+    }
+
+    /// A newer recycle bin setting is taken, unless the group it points to is not in the merged
+    /// database.
+    #[test]
+    fn test_meta_recycle_bin() {
+        let mut destination_db = create_test_database();
+        destination_db.meta.recyclebin_enabled = Some(true);
+        destination_db.meta.recyclebin_uuid = Some(GROUP1_ID.uuid());
+        destination_db.meta.recyclebin_changed = Some(at(1_000));
+
+        let mut source_db = destination_db.clone();
+        let bin_id = source_db
+            .root_mut()
+            .add_group()
+            .edit(|g| g.name = "Recycle Bin".to_string())
+            .id();
+        source_db.meta.recyclebin_uuid = Some(bin_id.uuid());
+        source_db.meta.recyclebin_changed = Some(at(2_000));
+
+        // the new recycle bin group is created by the merge, so it can be used
+        let mut merged_db = destination_db.clone();
+        let merge_result = merged_db.merge(&source_db).unwrap();
+        assert_eq!(meta_events(&merge_result), vec![MetaField::RecycleBin]);
+        assert_eq!(merged_db.meta.recyclebin_uuid, Some(bin_id.uuid()));
+        assert_eq!(merged_db.meta.recyclebin_changed, Some(at(2_000)));
+
+        // the new recycle bin group was deleted in destination later on, so keep the old one
+        destination_db
+            .deleted_objects
+            .insert(bin_id.uuid(), Some(Times::now()));
+        let merge_result = destination_db.merge(&source_db).unwrap();
+        assert_eq!(meta_events(&merge_result), vec![]);
+        assert!(destination_db.group(bin_id).is_none());
+        assert_eq!(destination_db.meta.recyclebin_uuid, Some(GROUP1_ID.uuid()));
+        assert_eq!(destination_db.meta.recyclebin_changed, Some(at(2_000)));
+    }
+
+    /// Database-wide custom data items are merged one by one.
+    #[test]
+    fn test_meta_custom_data() {
+        let mut destination_db = create_test_database();
+        let custom_data = &mut destination_db.meta.custom_data;
+        custom_data.insert(
+            "newer_in_source".into(),
+            custom_data_item("dest", Some(at(1_000))),
+        );
+        custom_data.insert("newer_in_dest".into(), custom_data_item("dest", Some(at(2_000))));
+        custom_data.insert("only_in_dest".into(), custom_data_item("dest", Some(at(1_000))));
+        custom_data.insert("untimed".into(), custom_data_item("dest", None));
+
+        let mut source_db = destination_db.clone();
+        let custom_data = &mut source_db.meta.custom_data;
+        custom_data.insert(
+            "newer_in_source".into(),
+            custom_data_item("source", Some(at(2_000))),
+        );
+        custom_data.insert(
+            "newer_in_dest".into(),
+            custom_data_item("source", Some(at(1_000))),
+        );
+        custom_data.remove("only_in_dest");
+        custom_data.insert("only_in_source".into(), custom_data_item("source", None));
+        custom_data.insert("untimed".into(), custom_data_item("source", None));
+
+        let merge_result = destination_db.merge(&source_db).unwrap();
+        assert_eq!(merge_result.warnings.len(), 0);
+        assert_eq!(
+            meta_events(&merge_result),
+            vec![
+                MetaField::CustomData("newer_in_source".into()),
+                MetaField::CustomData("only_in_source".into()),
+            ]
+        );
+
+        let value = |key: &str| destination_db.meta.custom_data.get(key).unwrap().value.clone();
+        let text = |s: &str| Some(CustomDataValue::String(s.to_string()));
+        assert_eq!(value("newer_in_source"), text("source"));
+        assert_eq!(value("newer_in_dest"), text("dest"));
+        assert_eq!(value("only_in_dest"), text("dest"));
+        assert_eq!(value("only_in_source"), text("source"));
+        // neither item has a timestamp and the source settings are not newer
+        assert_eq!(value("untimed"), text("dest"));
+
+        // with newer source settings, an item without timestamps is taken from source
+        source_db.meta.settings_changed = Some(Times::now());
+        let merge_result = destination_db.merge(&source_db).unwrap();
+        assert_eq!(
+            meta_events(&merge_result),
+            vec![MetaField::CustomData("untimed".into())]
+        );
+        assert_eq!(
+            destination_db.meta.custom_data.get("untimed").unwrap().value,
+            text("source")
+        );
+    }
+
+    /// Deletion records are copied for objects that the destination never had, keeping the earlier
+    /// deletion time for objects deleted on both sides.
+    #[test]
+    fn test_deleted_objects_are_merged() {
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+
+        let never_in_dest = uuid!("00000000-0000-0000-0000-0000000000a1");
+        let deleted_later_in_source = uuid!("00000000-0000-0000-0000-0000000000a2");
+        let deleted_earlier_in_source = uuid!("00000000-0000-0000-0000-0000000000a3");
+
+        destination_db
+            .deleted_objects
+            .insert(deleted_later_in_source, Some(at(1_000)));
+        destination_db
+            .deleted_objects
+            .insert(deleted_earlier_in_source, Some(at(2_000)));
+
+        source_db.deleted_objects.insert(never_in_dest, Some(at(1_000)));
+        source_db
+            .deleted_objects
+            .insert(deleted_later_in_source, Some(at(2_000)));
+        source_db
+            .deleted_objects
+            .insert(deleted_earlier_in_source, Some(at(1_000)));
+
+        let merge_result = destination_db.merge(&source_db).unwrap();
+        assert_eq!(merge_result.warnings.len(), 0);
+        let events: Vec<_> = merge_result
+            .events
+            .iter()
+            .map(|e| match (&e.target, &e.event_type) {
+                (MergeEventTarget::DeletedObject(uuid), MergeEventType::Created) => (*uuid, "created"),
+                (MergeEventTarget::DeletedObject(uuid), MergeEventType::Updated) => (*uuid, "updated"),
+                _ => panic!("unexpected event {:?}", e),
+            })
+            .collect();
+        assert_eq!(
+            events,
+            vec![(never_in_dest, "created"), (deleted_earlier_in_source, "updated")]
+        );
+
+        let deleted = &destination_db.deleted_objects;
+        assert_eq!(deleted.get(&never_in_dest), Some(&Some(at(1_000))));
+        assert_eq!(deleted.get(&deleted_later_in_source), Some(&Some(at(1_000))));
+        assert_eq!(deleted.get(&deleted_earlier_in_source), Some(&Some(at(1_000))));
+
+        let merge_result = destination_db.merge(&source_db).unwrap();
+        assert_eq!(merge_result.events.len(), 0);
+    }
+
+    /// An entry deleted in destination but changed later in source comes back, and its deletion
+    /// record is dropped.
+    #[test]
+    fn test_deleted_object_record_dropped_when_restored() {
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+
+        destination_db.entry_mut(ENTRY1_ID).unwrap().remove();
+        destination_db
+            .deleted_objects
+            .insert(ENTRY1_ID.uuid(), Some(at(1_000)));
+
+        source_db
+            .entry_mut(ENTRY1_ID)
+            .unwrap()
+            .edit_tracking(|e| e.set_unprotected(fields::TITLE, "changed after deletion"));
+
+        let merge_result = destination_db.merge(&source_db).unwrap();
+        assert_eq!(merge_result.warnings.len(), 0);
+        let deleted_object_events: Vec<_> = merge_result
+            .events
+            .iter()
+            .filter(|e| matches!(e.target, MergeEventTarget::DeletedObject(_)))
+            .collect();
+        assert_eq!(deleted_object_events.len(), 1);
+        assert!(matches!(
+            (&deleted_object_events[0].target, &deleted_object_events[0].event_type),
+            (MergeEventTarget::DeletedObject(uuid), MergeEventType::Deleted) if *uuid == ENTRY1_ID.uuid()
+        ));
+        assert!(destination_db.entry(ENTRY1_ID).is_some());
+        assert!(!destination_db.deleted_objects.contains_key(&ENTRY1_ID.uuid()));
+    }
+
+    /// A point in time `secs` seconds from now, later than any timestamp in a database made by
+    /// `create_test_database`.
+    fn later(secs: i64) -> jiff::civil::DateTime {
+        Times::now() + jiff::SignedDuration::from_secs(secs)
+    }
+
+    /// Test that the destination's version of an entry is kept in the history when a newer
+    /// version without history replaces it.
+    #[test]
+    fn test_replaced_version_is_kept_without_history() {
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+
+        source_db.entry_mut(ENTRY1_ID).unwrap().edit(|e| {
+            e.set_unprotected(fields::TITLE, "changed without history");
+            e.times.last_modification = Some(later(10));
+        });
+
+        destination_db.merge(&source_db).unwrap();
+        let entry = destination_db.entry(ENTRY1_ID).unwrap();
+        assert_eq!(entry.get(fields::TITLE), Some("changed without history"));
+        let history = entry.history.clone().unwrap();
+        assert_eq!(history.entries.len(), 1);
+        assert_eq!(history.entries[0].get(fields::TITLE), Some("entry1"));
+
+        let merge_result = destination_db.merge(&source_db).unwrap();
+        assert_eq!(merge_result.events.len(), 0);
+    }
+
+    /// Test that the destination's version of an entry is filed in the history only once, in
+    /// order, when the source changed the entry more than once since.
+    #[test]
+    fn test_replaced_version_is_filed_once() {
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+
+        source_db
+            .entry_mut(ENTRY1_ID)
+            .unwrap()
+            .edit_tracking(|e| e.set_unprotected(fields::TITLE, "first change"));
+        source_db.entry_mut(ENTRY1_ID).unwrap().times.last_modification = Some(later(10));
+        source_db
+            .entry_mut(ENTRY1_ID)
+            .unwrap()
+            .edit_tracking(|e| e.set_unprotected(fields::TITLE, "second change"));
+        source_db.entry_mut(ENTRY1_ID).unwrap().times.last_modification = Some(later(20));
+
+        let merge_result = destination_db.merge(&source_db).unwrap();
+        assert_eq!(merge_result.events.len(), 1);
+        let entry = destination_db.entry(ENTRY1_ID).unwrap();
+        assert_eq!(entry.get(fields::TITLE), Some("second change"));
+        let history = entry.history.clone().unwrap();
+        assert_history_ordered(&history);
+        let titles: Vec<_> = history.entries.iter().map(|e| e.get(fields::TITLE)).collect();
+        assert_eq!(titles, [Some("first change"), Some("entry1")]);
     }
 }
