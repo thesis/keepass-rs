@@ -16,7 +16,55 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 use sha2::{Digest, Sha256};
 
 pub const MASTER_SEED: u64 = 0xdead_beef_cafe_f00d;
-pub const DEMO_PASSWORD: &str = "demopass";
+
+/// The password of the fixture database `name` in `tests/resources`, as
+/// `tests/resources/passwords.txt` lists it. Fixture passwords live in that
+/// file, so no test writes a credential in its source.
+pub fn fixture_password(name: &str) -> String {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/passwords.txt");
+    let list = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {}", path, e));
+    password_in(&list, name).unwrap_or_else(|| panic!("{} lists no password for {}", path, name))
+}
+
+/// The password `list`, in the format of `tests/resources/passwords.txt`,
+/// gives the fixture `name`.
+pub fn password_in(list: &str, name: &str) -> Option<String> {
+    list.lines()
+        .filter(|line| !line.starts_with('#'))
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+        .map(str::to_owned)
+}
+
+/// A key holding the password of the fixture database `name`.
+pub fn fixture_key(name: &str) -> DatabaseKey {
+    DatabaseKey::new().with_password(&fixture_password(name))
+}
+
+/// A new random password, for a database a test creates itself.
+pub fn new_password() -> String {
+    use rand::distr::{Alphanumeric, SampleString};
+    Alphanumeric.sample_string(&mut rand::rng(), 24)
+}
+
+/// `bytes` random bytes in hex, for a secret a test makes itself, such as
+/// a local challenge-response secret.
+pub fn new_hex_secret(bytes: usize) -> String {
+    hex::encode(new_bytes(bytes))
+}
+
+/// `len` random bytes, for a key file, seed or IV a test makes itself.
+pub fn new_bytes(len: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; len];
+    rand::rng().fill_bytes(&mut bytes);
+    bytes
+}
+
+/// One random password for every database this test process creates
+/// through the combo matrix, which needs it for the life of the process.
+pub fn demo_password() -> &'static str {
+    static PASSWORD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PASSWORD.get_or_init(new_password)
+}
 
 fn calculate_sha256(elements: &[&[u8]]) -> Vec<u8> {
     let mut digest = Sha256::new();
@@ -152,7 +200,7 @@ pub fn round_trip_combos() -> Vec<Combo> {
                         compression: cm.clone(),
                         inner_cipher: ic.clone(),
                         kdf: kd.clone(),
-                        master_key: MasterKey::Password(DEMO_PASSWORD),
+                        master_key: MasterKey::Password(demo_password()),
                     });
                 }
             }
@@ -187,7 +235,7 @@ pub fn round_trip_combos() -> Vec<Combo> {
         compression: CompressionConfig::GZip,
         inner_cipher: InnerCipherConfig::ChaCha20,
         kdf: fast_argon2(),
-        master_key: MasterKey::PasswordAndKeyfile(DEMO_PASSWORD, KeyfileKind::Raw32(keyfile_seed)),
+        master_key: MasterKey::PasswordAndKeyfile(demo_password(), KeyfileKind::Raw32(keyfile_seed)),
     });
 
     combos

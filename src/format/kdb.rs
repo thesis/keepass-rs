@@ -550,9 +550,9 @@ mod kdb_tests {
 
     /// A KDB file with no groups or entries whose payload decrypts to `plaintext` under `key`.
     fn kdb_file(plaintext: &[u8], key: &DatabaseKey) -> Vec<u8> {
-        let master_seed = [1u8; 16];
-        let iv = [2u8; 16];
-        let transform_seed = [3u8; 32];
+        let master_seed = crate::test_credentials::new_bytes(16);
+        let iv = crate::test_credentials::new_bytes(16);
+        let transform_seed = crate::test_credentials::new_bytes(32);
 
         // A password alone is its own composite key in KDB.
         let composite_key: [u8; 32] = key.get_key_elements().unwrap()[0].as_slice().try_into().unwrap();
@@ -582,7 +582,7 @@ mod kdb_tests {
 
     #[test]
     fn padding_longer_than_the_payload() {
-        let key = DatabaseKey::new().with_password("demopass");
+        let key = DatabaseKey::new().with_password(&crate::test_credentials::new_password());
         let file = kdb_file(&[0x05], &key);
 
         assert!(matches!(

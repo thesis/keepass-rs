@@ -1,5 +1,7 @@
 //! Integration tests for various database examples
 
+mod common;
+
 #[allow(
     missing_docs,
     clippy::indexing_slicing,
@@ -16,6 +18,8 @@ mod file_read_tests {
     use uuid::uuid;
 
     use std::{fs::File, path::Path};
+
+    use crate::common::fixture_password;
 
     fn explore(parent: GroupRef<'_>) -> (usize, usize) {
         let mut total_entries = 0;
@@ -44,7 +48,7 @@ mod file_read_tests {
         let path = Path::new("tests/resources/test_db_with_password.kdbx");
         let db = Database::open(
             &mut File::open(path)?,
-            DatabaseKey::new().with_password("demopass"),
+            DatabaseKey::new().with_password(&fixture_password("test_db_with_password.kdbx")),
         )?;
 
         println!("{:?} DB Opened", db);
@@ -70,7 +74,7 @@ mod file_read_tests {
         let path = Path::new("tests/resources/test_db_kdbx3_with_attachments.kdbx");
         let db = Database::open(
             &mut File::open(path)?,
-            DatabaseKey::new().with_password("demopass"),
+            DatabaseKey::new().with_password(&fixture_password("test_db_kdbx3_with_attachments.kdbx")),
         )?;
         assert_eq!(db.config.version, DatabaseVersion::KDB3(1));
 
@@ -158,7 +162,7 @@ mod file_read_tests {
 
         let db = Database::open(
             &mut File::open(path)?,
-            DatabaseKey::new().with_password("demopass"),
+            DatabaseKey::new().with_password(&fixture_password("test_db_kdbx4_with_password_argon2.kdbx")),
         )?;
 
         println!("{:?} DB Opened", db);
@@ -176,7 +180,7 @@ mod file_read_tests {
 
         let db = Database::open(
             &mut File::open(path)?,
-            DatabaseKey::new().with_password("demopass"),
+            DatabaseKey::new().with_password(&fixture_password("test_db_kdbx4_with_password_argon2id.kdbx")),
         )?;
 
         println!("{:?} DB Opened", db);
@@ -193,7 +197,7 @@ mod file_read_tests {
         let path = Path::new("tests/resources/test_db_kdbx4_with_password_aes.kdbx");
         let db = Database::open(
             &mut File::open(path)?,
-            DatabaseKey::new().with_password("demopass"),
+            DatabaseKey::new().with_password(&fixture_password("test_db_kdbx4_with_password_aes.kdbx")),
         )?;
 
         println!("{:?} DB Opened", db);
@@ -211,7 +215,9 @@ mod file_read_tests {
 
         let db = Database::open(
             &mut File::open(path)?,
-            DatabaseKey::new().with_password("demopass"),
+            DatabaseKey::new().with_password(&fixture_password(
+                "test_db_kdbx4_with_password_argon2_twofish.kdbx",
+            )),
         )?;
 
         println!("{:?} DB Opened", db);
@@ -229,7 +235,9 @@ mod file_read_tests {
 
         let db = Database::open(
             &mut File::open(path)?,
-            DatabaseKey::new().with_password("demopass"),
+            DatabaseKey::new().with_password(&fixture_password(
+                "test_db_kdbx4_with_password_argon2_chacha20.kdbx",
+            )),
         )?;
 
         println!("{:?} DB Opened", db);
@@ -247,7 +255,9 @@ mod file_read_tests {
 
         let db = Database::open(
             &mut File::open(path)?,
-            DatabaseKey::new().with_password("demopass"),
+            DatabaseKey::new().with_password(&fixture_password(
+                "test_db_kdbx4_with_password_argon2id_twofish.kdbx",
+            )),
         )?;
 
         println!("{:?} DB Opened", db);
@@ -265,7 +275,9 @@ mod file_read_tests {
 
         let db = Database::open(
             &mut File::open(path)?,
-            DatabaseKey::new().with_password("demopass"),
+            DatabaseKey::new().with_password(&fixture_password(
+                "test_db_kdbx4_with_password_argon2id_chacha20.kdbx",
+            )),
         )?;
 
         println!("{:?} DB Opened", db);
@@ -304,7 +316,7 @@ mod file_read_tests {
         let db = Database::open(
             &mut File::open(path)?,
             DatabaseKey::new()
-                .with_password("demopass")
+                .with_password(&fixture_password("test_db_kdbx4_with_keyfile_v2.kdbx"))
                 .with_keyfile(&mut File::open(kf_path)?)?,
         )?;
 
@@ -326,7 +338,7 @@ mod file_read_tests {
         let db = Database::open(
             &mut File::open(path)?,
             DatabaseKey::new()
-                .with_password("demopass")
+                .with_password(&fixture_password("test_db_kdbx4_with_keyfile_v2_alt.kdbx"))
                 .with_keyfile(&mut File::open(kf_path)?)?,
         )?;
 
@@ -345,7 +357,7 @@ mod file_read_tests {
         let path = Path::new("tests/resources/broken_random_data.kdbx");
         Database::open(
             &mut File::open(path).unwrap(),
-            DatabaseKey::new().with_password(""),
+            DatabaseKey::new().with_password(&fixture_password("broken_random_data.kdbx")),
         )
         .unwrap();
     }
@@ -356,7 +368,7 @@ mod file_read_tests {
         let path = Path::new("tests/resources/broken_kdbx_version.kdbx");
         Database::open(
             &mut File::open(path).unwrap(),
-            DatabaseKey::new().with_password(""),
+            DatabaseKey::new().with_password(&fixture_password("broken_kdbx_version.kdbx")),
         )
         .unwrap();
     }
@@ -364,7 +376,10 @@ mod file_read_tests {
     #[test]
     fn open_kdb_with_password() -> Result<(), DatabaseOpenError> {
         let path = Path::new("tests/resources/test_db_kdb_with_password.kdb");
-        let db = Database::open(&mut File::open(path)?, DatabaseKey::new().with_password("foobar"))?;
+        let db = Database::open(
+            &mut File::open(path)?,
+            DatabaseKey::new().with_password(&fixture_password("test_db_kdb_with_password.kdb")),
+        )?;
 
         println!("{:?} DB Opened", db);
         assert_eq!(db.config.version, DatabaseVersion::KDB(2));
@@ -385,7 +400,7 @@ mod file_read_tests {
         let path = Path::new("tests/resources/test_db_kdb3_with_file_larger_1mb.kdbx");
         let db = Database::open(
             &mut File::open(path)?,
-            DatabaseKey::new().with_password("demopass"),
+            DatabaseKey::new().with_password(&fixture_password("test_db_kdb3_with_file_larger_1mb.kdbx")),
         )?;
 
         println!("{:?} DB Opened", db);
@@ -407,7 +422,9 @@ mod file_read_tests {
 
         let db = Database::open(
             &mut File::open(path)?,
-            DatabaseKey::new().with_password("demopass"),
+            DatabaseKey::new().with_password(&fixture_password(
+                "test_db_kdbx4_with_password_deleted_entry.kdbx",
+            )),
         )?;
 
         println!("{:?} DB Opened", db);
@@ -431,10 +448,10 @@ mod file_read_tests {
         let db = Database::open(
             &mut File::open(path)?,
             DatabaseKey::new()
-                .with_password("demopass")
-                .with_challenge_response_key(keepass::ChallengeResponseKey::LocalChallenge(
-                    "0102030405060708090a0b0c0d0e0f1011121314".to_string(),
-                )),
+                .with_password(&fixture_password("test_db_with_challenge_response_key.kdbx"))
+                .with_challenge_response_key(keepass::ChallengeResponseKey::LocalChallenge(fixture_password(
+                    "test_db_with_challenge_response_key.kdbx:challenge",
+                ))),
         )?;
 
         assert_eq!(db.root().name, "Root");
@@ -452,7 +469,7 @@ mod file_read_tests {
         let db = Database::open(
             &mut File::open(path)?,
             DatabaseKey::new()
-                .with_password("demopass")
+                .with_password(&fixture_password("test_db_with_challenge_response_key.kdbx"))
                 .with_challenge_response_key(keepass::ChallengeResponseKey::YubikeyChallenge(
                     yubikey,
                     "2".to_string(),
@@ -470,7 +487,7 @@ mod file_read_tests {
         let path = Path::new("tests/resources/test_db_kdbx41_with_password_aes.kdbx");
         let db = Database::open(
             &mut File::open(path)?,
-            DatabaseKey::new().with_password("demopass"),
+            DatabaseKey::new().with_password(&fixture_password("test_db_kdbx41_with_password_aes.kdbx")),
         )?;
 
         println!("{:?} DB Opened", db);
@@ -591,7 +608,10 @@ mod file_read_tests {
         for one_len in 0..=file_len {
             print!("Trying length: {}", one_len);
             let current_slice = &file_as_vec[..one_len];
-            let res = Database::parse(current_slice, DatabaseKey::new().with_password("demopass"));
+            let res = Database::parse(
+                current_slice,
+                DatabaseKey::new().with_password(&fixture_password("test_db_few_rounds.kdbx")),
+            );
             match res {
                 Ok(db) => {
                     println!(" - DB Opened");

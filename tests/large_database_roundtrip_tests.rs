@@ -1,6 +1,8 @@
 //! Tests for writing and reading back large databases. This guards against issues that might
 //! affect large databases, such as memory management problems or performance bottlenecks.
 
+mod common;
+
 #[cfg(feature = "save_kdbx4")]
 #[allow(missing_docs, clippy::unwrap_used)]
 mod large_file_roundtrip_tests {
@@ -16,7 +18,6 @@ mod large_file_roundtrip_tests {
 
     /// Constants for the test database.
     const TEST_DATABASE_FILE_NAME: &str = "demo.kdbx";
-    const TEST_DATABASE_PASSWORD: &str = "demopass";
 
     /// Writing and reading back a large databack should function as expected.
     /// This tests guards against issues that might affect large databases.
@@ -35,7 +36,7 @@ mod large_file_roundtrip_tests {
         }
 
         // Define database key.
-        let key = DatabaseKey::new().with_password(TEST_DATABASE_PASSWORD);
+        let key = DatabaseKey::new().with_password(crate::common::demo_password());
         db.save(&mut File::create(TEST_DATABASE_FILE_NAME)?, key.clone())?;
 
         // Read the database that was written in the previous block.

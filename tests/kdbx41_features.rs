@@ -15,7 +15,7 @@ use keepass::{
     DatabaseKey,
 };
 
-const PASSWORD: &str = "demopass";
+mod common;
 
 fn fast_kdbx41_config() -> DatabaseConfig {
     let mut cfg = DatabaseConfig::default();
@@ -30,9 +30,16 @@ fn fast_kdbx41_config() -> DatabaseConfig {
 
 fn save_then_open(db: &Database) -> Database {
     let mut buf = Vec::new();
-    db.save(&mut buf, DatabaseKey::new().with_password(PASSWORD))
-        .expect("save");
-    Database::open(&mut buf.as_slice(), DatabaseKey::new().with_password(PASSWORD)).expect("open")
+    db.save(
+        &mut buf,
+        DatabaseKey::new().with_password(common::demo_password()),
+    )
+    .expect("save");
+    Database::open(
+        &mut buf.as_slice(),
+        DatabaseKey::new().with_password(common::demo_password()),
+    )
+    .expect("open")
 }
 
 fn fixed_time() -> jiff::civil::DateTime {
@@ -294,7 +301,7 @@ fn deleted_objects_round_trip() {
 #[test]
 fn deleted_object_uses_canonical_xml_tag() {
     let (db, _) = build_kdbx41_rich_database();
-    let key = DatabaseKey::new().with_password(PASSWORD);
+    let key = DatabaseKey::new().with_password(common::demo_password());
     let mut saved = Vec::new();
     db.save(&mut saved, key.clone()).expect("save");
 

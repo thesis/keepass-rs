@@ -4,14 +4,20 @@ use std::convert::{TryFrom, TryInto};
 
 use byteorder::{ByteOrder, LittleEndian};
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
+    cancel::{wipe, Cancel, Cancelled},
+    compression::{gunzip_cancellable, DecompressError},
     config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
-    crypt::{self, ciphers::Cipher},
+    crypt::{
+        self,
+        ciphers::{decrypt_outer_in_place, Cipher, InPlaceDecryptError},
+    },
     db::{Database, DatabaseFormatError, DatabaseOpenError, Value},
     format::{
-        get_slice, hmac_block_stream,
+        get_slice,
+        hmac_block_stream::{self, BlockStreamError},
         kdbx4::{
             KDBX4OuterHeader, HEADER_COMMENT, HEADER_COMPRESSION_ID, HEADER_ENCRYPTION_IV, HEADER_END,
             HEADER_KDF_PARAMS, HEADER_MASTER_SEED, HEADER_OUTER_ENCRYPTION_ID, HEADER_PUBLIC_CUSTOM_DATA,
@@ -75,6 +81,49 @@ fn db_from_decrypted(decrypted: DecryptedKdbx4) -> Result<Database, DatabaseOpen
     Ok(db)
 }
 
+/// Like [`parse_kdbx4_with_transformed_key`], but consults `proceed`
+/// between bounded pieces of work (see [`crate::cancel`]) and fails with
+/// [`DatabaseOpenError::Cancelled`] once it returns false.
+///
+/// The decrypted payload, the decompressed payload and the inner stream
+/// key are wiped before this returns, whatever it returns.
+pub(crate) fn parse_kdbx4_with_transformed_key_cancellable(
+    data: &[u8],
+    transformed_key: &[u8; 32],
+    proceed: &dyn Fn() -> bool,
+) -> Result<Database, DatabaseOpenError> {
+    let cancel = Cancel::new(proceed);
+    let result = (|| {
+        let (decrypted, _key) =
+            decrypt_kdbx4_payload(data, Kdbx4KeySource::Transformed(transformed_key), &cancel)?;
+        let Kdbx4Payload {
+            config,
+            header_attachments,
+            mut inner_decryptor,
+            payload,
+            body_start,
+        } = decrypted;
+        let mut payload = payload;
+        let xml = payload
+            .get(body_start..)
+            .ok_or(DatabaseOpenError::UnexpectedEof)?;
+        let mut db = crate::format::xml_db::parse_xml_cancellable(
+            xml,
+            header_attachments,
+            &mut *inner_decryptor,
+            &cancel,
+        )
+        .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::Xml(e))))?;
+        wipe(&mut payload, &cancel).map_err(|Cancelled| DatabaseOpenError::Cancelled)?;
+        db.config = config;
+        Ok(db)
+    })();
+    if cancel.is_cancelled() {
+        return Err(DatabaseOpenError::Cancelled);
+    }
+    result
+}
+
 /// Open and decrypt a KeePass KDBX4 database from a source and key elements
 pub(crate) fn decrypt_kdbx4(data: &[u8], db_key: &DatabaseKey) -> Result<DecryptedKdbx4, DatabaseOpenError> {
     Ok(decrypt_kdbx4_inner(data, Kdbx4KeySource::Derive(db_key))?.0)
@@ -92,6 +141,47 @@ fn decrypt_kdbx4_inner(
     data: &[u8],
     key_source: Kdbx4KeySource<'_>,
 ) -> Result<(DecryptedKdbx4, Zeroizing<[u8; 32]>), DatabaseOpenError> {
+    let (decrypted, transformed_key) = decrypt_kdbx4_payload(data, key_source, &Cancel::never())?;
+
+    // after inner header is one XML document
+    let xml = decrypted
+        .payload
+        .get(decrypted.body_start..)
+        .ok_or(DatabaseOpenError::UnexpectedEof)?
+        .to_vec();
+
+    Ok((
+        (
+            decrypted.config,
+            decrypted.header_attachments,
+            decrypted.inner_decryptor,
+            xml,
+        ),
+        transformed_key,
+    ))
+}
+
+/// A KDBX4 file's payload, decrypted and decompressed, and what parsing
+/// its XML needs.
+struct Kdbx4Payload {
+    config: DatabaseConfig,
+    header_attachments: Vec<Value<Vec<u8>>>,
+    inner_decryptor: Box<dyn Cipher>,
+    /// The inner header and the XML after it, wiped when dropped.
+    payload: Zeroizing<Vec<u8>>,
+    /// Where the XML starts in `payload`.
+    body_start: usize,
+}
+
+/// Verify, decrypt and decompress a KDBX4 file's payload, consulting
+/// `cancel` before each [`CHUNK`](crate::cancel::CHUNK) of the block
+/// stream it checks, of the payload it decrypts, and of the output it
+/// decompresses.
+fn decrypt_kdbx4_payload(
+    data: &[u8],
+    key_source: Kdbx4KeySource<'_>,
+    cancel: &Cancel<'_>,
+) -> Result<(Kdbx4Payload, Zeroizing<[u8; 32]>), DatabaseOpenError> {
     let version = DatabaseVersion::parse(data)?;
 
     // parse header
@@ -147,10 +237,11 @@ fn decrypt_kdbx4_inner(
         Kdbx4KeySource::Transformed(tk) => Zeroizing::new(*tk),
     };
 
-    let master_key = crypt::calculate_sha256(&[outer_header.master_seed.as_ref(), transformed_key.as_slice()]);
+    let mut master_key =
+        crypt::calculate_sha256(&[outer_header.master_seed.as_ref(), transformed_key.as_slice()]);
 
     // verify credentials
-    let hmac_key = crypt::calculate_sha512(&[
+    let mut hmac_key = crypt::calculate_sha512(&[
         &outer_header.master_seed,
         transformed_key.as_slice(),
         &hmac_block_stream::HMAC_KEY_END,
@@ -167,33 +258,50 @@ fn decrypt_kdbx4_inner(
     }
 
     // read encrypted payload from hmac-verified block stream
-    let payload_encrypted = hmac_block_stream::read_hmac_block_stream(hmac_block_stream, &hmac_key)
-        .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::BlockStream(e))))?;
+    let block_data = hmac_block_stream::read_hmac_block_stream(hmac_block_stream, &hmac_key, cancel);
+    hmac_key.as_mut_slice().zeroize();
+    let mut decrypted = Zeroizing::new(block_data.map_err(|e| match e {
+        BlockStreamError::Cancelled => DatabaseOpenError::Cancelled,
+        e => DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::BlockStream(e))),
+    })?);
 
     // Decrypt and decompress encrypted payload
-    let payload_compressed = outer_header
-        .outer_cipher_config
-        .get_cipher(&master_key, &outer_header.outer_iv)?
-        .decrypt(&payload_encrypted)?;
+    let plaintext_len = decrypt_outer_in_place(
+        &outer_header.outer_cipher_config,
+        &master_key,
+        &outer_header.outer_iv,
+        &mut decrypted,
+        cancel,
+    );
+    master_key.as_mut_slice().zeroize();
+    let plaintext_len = plaintext_len.map_err(|e| match e {
+        InPlaceDecryptError::Cryptography(e) => DatabaseOpenError::Cryptography(e),
+        InPlaceDecryptError::Cancelled => DatabaseOpenError::Cancelled,
+    })?;
+    decrypted.truncate(plaintext_len);
 
-    let payload = outer_header
-        .compression_config
-        .get_compression()
-        .decompress(&payload_compressed)?;
+    let payload = match outer_header.compression_config {
+        CompressionConfig::None => decrypted,
+        CompressionConfig::GZip => {
+            let payload = gunzip_cancellable(&decrypted, cancel).map_err(|e| match e {
+                DecompressError::Io(e) => DatabaseOpenError::Io(e),
+                DecompressError::Cancelled => DatabaseOpenError::Cancelled,
+            })?;
+            wipe(&mut decrypted, cancel).map_err(|Cancelled| DatabaseOpenError::Cancelled)?;
+            payload
+        }
+    };
 
     // KDBX4 has inner header, too - parse it
-    let (header_attachments, inner_header, body_start) = parse_inner_header(&payload)
+    let (header_attachments, mut inner_header, body_start) = parse_inner_header(&payload, cancel)
         .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::InnerHeader(e))))?;
-
-    // after inner header is one XML document
-    let xml = payload
-        .get(body_start..)
-        .ok_or(DatabaseOpenError::UnexpectedEof)?;
 
     // initialize the inner decryptor
     let inner_decryptor = inner_header
         .inner_random_stream
-        .get_cipher(&inner_header.inner_random_stream_key)?;
+        .get_cipher(&inner_header.inner_random_stream_key);
+    inner_header.inner_random_stream_key.zeroize();
+    let inner_decryptor = inner_decryptor?;
 
     let config = DatabaseConfig {
         version,
@@ -205,7 +313,13 @@ fn decrypt_kdbx4_inner(
     };
 
     Ok((
-        (config, header_attachments, inner_decryptor, xml.to_vec()),
+        Kdbx4Payload {
+            config,
+            header_attachments,
+            inner_decryptor,
+            payload,
+            body_start,
+        },
         transformed_key,
     ))
 }
@@ -365,6 +479,7 @@ pub enum Kdbx4OuterHeaderError {
 #[allow(clippy::type_complexity)]
 fn parse_inner_header(
     data: &[u8],
+    cancel: &Cancel<'_>,
 ) -> Result<(Vec<Value<Vec<u8>>>, KDBX4InnerHeader, usize), Kdbx4InnerHeaderError> {
     let mut pos = 0;
 
@@ -373,6 +488,11 @@ fn parse_inner_header(
     let mut header_attachments = Vec::new();
 
     loop {
+        // Before each field, as an attachment can be large.
+        cancel
+            .checkpoint()
+            .map_err(|_| Kdbx4InnerHeaderError::Cancelled)?;
+
         let entry_type = *data.get(pos).ok_or(Kdbx4InnerHeaderError::UnexpectedEof)?;
 
         let entry_length = data
@@ -404,7 +524,15 @@ fn parse_inner_header(
                 }
 
                 let flags = entry_buffer[0];
-                let data = entry_buffer[1..].to_vec();
+                // Copied a chunk at a time, as an attachment can be large.
+                let mut copy = Zeroizing::new(Vec::with_capacity(entry_buffer.len() - 1));
+                for piece in entry_buffer[1..].chunks(crate::cancel::CHUNK) {
+                    cancel
+                        .checkpoint()
+                        .map_err(|_| Kdbx4InnerHeaderError::Cancelled)?;
+                    copy.extend_from_slice(piece);
+                }
+                let data = std::mem::take(&mut *copy);
 
                 let protected = flags & 0x01 != 0;
 
@@ -451,7 +579,7 @@ mod tests {
             header.extend_from_slice(&[0u8; 4][..len]);
 
             assert!(matches!(
-                parse_inner_header(&header),
+                parse_inner_header(&header, &Cancel::never()),
                 Err(Kdbx4InnerHeaderError::UnexpectedEof)
             ));
         }
@@ -464,7 +592,7 @@ mod tests {
         header.extend_from_slice(&[0u8; 16]);
 
         assert!(matches!(
-            parse_inner_header(&header),
+            parse_inner_header(&header, &Cancel::never()),
             Err(Kdbx4InnerHeaderError::UnexpectedEof)
         ));
     }
@@ -489,6 +617,10 @@ pub enum Kdbx4InnerHeaderError {
     /// The file ended unexpectedly while parsing the inner header
     #[error("Unexpected end of file while parsing inner header")]
     UnexpectedEof,
+
+    /// The caller cancelled the open while the inner header was being read
+    #[error("Cancelled while parsing inner header")]
+    Cancelled,
 }
 
 /// Errors that can occur while parsing a KDBX4 database

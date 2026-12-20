@@ -3,13 +3,19 @@ use std::convert::TryInto;
 use aes::Aes256;
 #[cfg(feature = "save_kdbx4")]
 use cipher::BlockModeEncrypt;
-use cipher::{block_padding::Pkcs7, BlockModeDecrypt};
+use cipher::{
+    block_padding::{Padding, Pkcs7},
+    consts::U16,
+    BlockModeDecrypt,
+};
 use hybrid_array::Array as GenericArray;
 use salsa20::{
     cipher::{KeyIvInit, StreamCipher},
     Salsa20,
 };
 
+use crate::cancel::{Cancel, Cancelled, CHUNK};
+use crate::config::OuterCipherConfig;
 use crate::crypt::{calculate_sha256, CryptographyError};
 
 pub(crate) trait Cipher {
@@ -243,4 +249,74 @@ impl Cipher for PlainCipher {
     fn key_size() -> usize {
         1
     }
+}
+
+/// Why an in-place decryption stopped.
+pub(crate) enum InPlaceDecryptError {
+    Cryptography(CryptographyError),
+    Cancelled,
+}
+
+impl From<CryptographyError> for InPlaceDecryptError {
+    fn from(e: CryptographyError) -> Self {
+        InPlaceDecryptError::Cryptography(e)
+    }
+}
+
+impl From<Cancelled> for InPlaceDecryptError {
+    fn from(_: Cancelled) -> Self {
+        InPlaceDecryptError::Cancelled
+    }
+}
+
+/// Decrypts `buf` in place with an outer cipher, as [`Cipher::decrypt`]
+/// does for the whole buffer at once, and returns the plaintext's length
+/// (the CBC ciphers strip their PKCS #7 padding). It consults `cancel`
+/// before each [`CHUNK`] it decrypts.
+pub(crate) fn decrypt_outer_in_place(
+    config: &OuterCipherConfig,
+    key: &[u8],
+    iv: &[u8],
+    buf: &mut [u8],
+    cancel: &Cancel<'_>,
+) -> Result<usize, InPlaceDecryptError> {
+    match config {
+        OuterCipherConfig::AES256 => cbc_decrypt_in_place(
+            Aes256CbcDecryptor::new_from_slices(key, iv).map_err(CryptographyError::from)?,
+            buf,
+            cancel,
+        ),
+        OuterCipherConfig::Twofish => cbc_decrypt_in_place(
+            TwofishCbcDecryptor::new_from_slices(key, iv).map_err(CryptographyError::from)?,
+            buf,
+            cancel,
+        ),
+        OuterCipherConfig::ChaCha20 => {
+            let mut cipher = chacha20::ChaCha20::new_from_slices(key, iv).map_err(CryptographyError::from)?;
+            for piece in buf.chunks_mut(CHUNK) {
+                cancel.checkpoint()?;
+                cipher.apply_keystream(piece);
+            }
+            Ok(buf.len())
+        }
+    }
+}
+
+fn cbc_decrypt_in_place<D: BlockModeDecrypt<BlockSize = U16>>(
+    mut mode: D,
+    buf: &mut [u8],
+    cancel: &Cancel<'_>,
+) -> Result<usize, InPlaceDecryptError> {
+    let (blocks, tail) = GenericArray::<u8, U16>::slice_as_chunks_mut(buf);
+    if !tail.is_empty() {
+        return Err(CryptographyError::InvalidPadding(cipher::block_padding::Error).into());
+    }
+    for piece in blocks.chunks_mut(CHUNK / 16) {
+        cancel.checkpoint()?;
+        mode.decrypt_blocks(piece);
+    }
+    let len = Pkcs7::unpad_blocks(blocks)
+        .map_err(CryptographyError::from)?
+        .len();
+    Ok(len)
 }

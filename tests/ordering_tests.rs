@@ -3,13 +3,13 @@
 
 mod common;
 
-use crate::common::{save_then_open, DEMO_PASSWORD};
+use crate::common::{demo_password, save_then_open};
 use keepass::{db::fields, Database, DatabaseKey};
 
 #[test]
 fn group_and_entry_order_should_survive_round_trip() {
     let db = setup_database();
-    let key = DatabaseKey::new().with_password(DEMO_PASSWORD);
+    let key = DatabaseKey::new().with_password(demo_password());
 
     // Write database to byte array and read it
     let actual = save_then_open(&db, key);
@@ -30,7 +30,7 @@ fn group_and_entry_order_should_survive_round_trip() {
 #[test]
 fn group_and_entry_order_should_survive_round_trip_after_deletion() {
     let mut db = setup_database();
-    let key = DatabaseKey::new().with_password(DEMO_PASSWORD);
+    let key = DatabaseKey::new().with_password(demo_password());
 
     // Delete some of the groups and entries
     let deleted_group_indexes = [0, 8, 19];

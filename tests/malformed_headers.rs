@@ -12,13 +12,16 @@ use std::convert::TryInto;
 
 use keepass::{Database, DatabaseKey};
 
+mod common;
+
 /// The 12-byte version header of a KDBX 4.1 file.
 const KDBX4_VERSION: [u8; 12] = [
     0x03, 0xd9, 0xa2, 0x9a, 0x67, 0xfb, 0x4b, 0xb5, 0x01, 0x00, 0x04, 0x00,
 ];
 
+/// Any key: these files are refused before a key is used.
 fn key() -> DatabaseKey {
-    DatabaseKey::new().with_password("demopass")
+    DatabaseKey::new().with_password(&common::new_password())
 }
 
 /// A KDBX4 file that holds only an outer header made of `entries`.
@@ -183,7 +186,7 @@ fn open_panics(file: &[u8], key: &DatabaseKey) -> bool {
 #[test]
 fn truncated_and_mutated_headers_do_not_panic() {
     let file = std::fs::read("tests/resources/test_db_kdbx41_features.kdbx").expect("read fixture");
-    let key = DatabaseKey::new().with_password("demopass");
+    let key = common::fixture_key("test_db_kdbx41_features.kdbx");
     assert!(Database::parse(&file, key.clone()).is_ok());
 
     let mut panics = Vec::new();

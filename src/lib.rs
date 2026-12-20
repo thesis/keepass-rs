@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![recursion_limit = "1024"]
 
+mod cancel;
 mod compression;
 pub mod config;
 pub(crate) mod crypt;
@@ -9,6 +10,8 @@ pub mod error;
 pub(crate) mod format;
 
 mod key;
+#[cfg(test)]
+mod test_credentials;
 mod transformed_key;
 
 pub use self::db::Database;

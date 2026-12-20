@@ -1,5 +1,7 @@
 //! Tests for the Entry API
 
+mod common;
+
 #[allow(missing_docs, clippy::expect_used, clippy::unwrap_used)]
 mod entry_tests {
     use keepass::{db::DatabaseOpenError, Database, DatabaseKey};
@@ -11,7 +13,7 @@ mod entry_tests {
         let path = Path::new("tests/resources/test_db_with_password.kdbx");
         let db = Database::open(
             &mut File::open(path)?,
-            DatabaseKey::new().with_password("demopass"),
+            DatabaseKey::new().with_password(&crate::common::fixture_password("test_db_with_password.kdbx")),
         )?;
 
         let root = db.root();
@@ -66,7 +68,9 @@ mod entry_tests {
         let path = Path::new("tests/resources/test_db_kdbx4_with_password_aes.kdbx");
         let db = Database::open(
             &mut File::open(path)?,
-            DatabaseKey::new().with_password("demopass"),
+            DatabaseKey::new().with_password(&crate::common::fixture_password(
+                "test_db_kdbx4_with_password_aes.kdbx",
+            )),
         )?;
 
         let root = db.root();
@@ -91,7 +95,9 @@ mod entry_tests {
         let path = Path::new("tests/resources/test_db_kdbx3_with_chacha20_protected_fields.kdbx");
         let db = Database::open(
             &mut File::open(path)?,
-            DatabaseKey::new().with_password("password"),
+            DatabaseKey::new().with_password(&crate::common::fixture_password(
+                "test_db_kdbx3_with_chacha20_protected_fields.kdbx",
+            )),
         )?;
 
         for e in db.iter_all_entries() {
@@ -106,7 +112,7 @@ mod entry_tests {
         let path = Path::new("tests/resources/test_db_kdbx4_with_password_aes.kdbx");
         let db = Database::open(
             &mut File::open(path)?,
-            DatabaseKey::new().with_password("this password is not correct"),
+            DatabaseKey::new().with_password(&crate::common::new_password()),
         );
 
         assert!(db.is_err());
