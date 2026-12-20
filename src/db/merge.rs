@@ -1113,7 +1113,7 @@ fn merge_deleted_objects(dest_db: &mut Database, source_db: &Database, log: &mut
 }
 
 /// Whether deletion time `a` is known and earlier than `b`, or `b` is unknown.
-fn is_earlier(a: Option<NaiveDateTime>, b: Option<NaiveDateTime>) -> bool {
+fn is_earlier(a: Option<DateTime>, b: Option<DateTime>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => a < b,
         (Some(_), None) => true,
@@ -2895,8 +2895,8 @@ mod merge_tests {
     }
 
     /// A fixed point in time, `secs` seconds after the epoch.
-    fn at(secs: i64) -> chrono::NaiveDateTime {
-        chrono::DateTime::from_timestamp(secs, 0).unwrap().naive_utc()
+    fn at(secs: i64) -> jiff::civil::DateTime {
+        jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::from_second(secs).unwrap())
     }
 
     fn meta_events(log: &MergeLog) -> Vec<MetaField> {
@@ -2909,7 +2909,7 @@ mod merge_tests {
             .collect()
     }
 
-    fn custom_data_item(value: &str, last_modification_time: Option<chrono::NaiveDateTime>) -> CustomDataItem {
+    fn custom_data_item(value: &str, last_modification_time: Option<jiff::civil::DateTime>) -> CustomDataItem {
         CustomDataItem {
             value: Some(CustomDataValue::String(value.to_string())),
             last_modification_time,
@@ -3159,8 +3159,8 @@ mod merge_tests {
 
     /// A point in time `secs` seconds from now, later than any timestamp in a database made by
     /// `create_test_database`.
-    fn later(secs: i64) -> chrono::NaiveDateTime {
-        Times::now() + chrono::TimeDelta::seconds(secs)
+    fn later(secs: i64) -> jiff::civil::DateTime {
+        Times::now() + jiff::SignedDuration::from_secs(secs)
     }
 
     /// Test that the destination's version of an entry is kept in the history when a newer
