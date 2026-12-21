@@ -8,7 +8,7 @@ use crate::{
     compression::Compression,
     db::Color,
     format::xml_db::{
-        custom_serde::{cs_base64, cs_opt_bool, cs_opt_fromstr, cs_opt_string},
+        custom_serde::{cs_base64, cs_opt_bool, cs_opt_fromstr, cs_opt_string, cs_opt_text},
         entry::UnprotectError,
         timestamp::Timestamp,
         UUID,
@@ -18,16 +18,16 @@ use crate::{
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Meta {
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_text", skip_serializing_if = "Option::is_none")]
     generator: Option<String>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_text", skip_serializing_if = "Option::is_none")]
     database_name: Option<String>,
 
     #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
     database_name_changed: Option<Timestamp>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_text", skip_serializing_if = "Option::is_none")]
     database_description: Option<String>,
 
     #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
@@ -35,7 +35,7 @@ pub struct Meta {
 
     #[serde(
         default,
-        with = "cs_opt_string",
+        with = "cs_opt_text",
         rename = "DefaultUserName",
         skip_serializing_if = "Option::is_none"
     )]
@@ -449,7 +449,7 @@ pub struct Icon {
     #[serde(rename = "UUID")]
     pub uuid: UUID,
 
-    #[serde(default, with = "cs_opt_string")]
+    #[serde(default, with = "cs_opt_text")]
     pub name: Option<String>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]

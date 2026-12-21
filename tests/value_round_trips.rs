@@ -16,39 +16,104 @@ fn round_trip(db: &Database) -> Database {
     Database::open(&mut bytes.as_slice(), key()).expect("open")
 }
 
-/// A field, a tag and a group name made only of whitespace come back as
-/// they were written.
+/// Texts made only of whitespace, and texts with whitespace around or inside them. U+00A0 and
+/// U+3000 are spaces to Unicode but not to XML.
+const WHITESPACE_TEXTS: [&str; 15] = [
+    " ",
+    "   ",
+    "\t",
+    "\n",
+    "\r\n",
+    " \t \r\n ",
+    "  leading",
+    "trailing  ",
+    " both ",
+    "\tline one\nline two\n",
+    "\n\nmiddle\r\n\r\n",
+    "a\u{a0}",
+    "\u{a0}",
+    "\u{3000}",
+    " \u{a0}\t",
+];
+
+/// Every text an entry, its history, a group and the database carry comes back as it was
+/// written, whitespace included.
 ///
-/// They come back empty: quick-xml's deserializer skips a text event that
-/// is all whitespace (`skip_whitespaces`, and it does not honour
-/// `xml:space`), so `<Value>   </Value>` reads as an empty value. The
-/// smallest fix is likely on the writer: write a value that is all
-/// whitespace with its characters as references (`&#32;`), which every
-/// XML reader decodes and which quick-xml does not treat as blank text.
+/// Tags are left out: KeePass and KeePassXC trim each tag and split on tabs, and so does this
+/// crate.
 #[test]
-#[ignore = "whitespace-only text reads back empty"]
-fn whitespace_only_text_survives_a_round_trip() {
-    for text in [" ", "   ", "\t", "\n", " \t \n "] {
+fn whitespace_in_text_survives_a_round_trip() {
+    for text in WHITESPACE_TEXTS {
         let mut db = Database::new();
+        db.meta.database_name = Some(text.to_string());
+        db.meta.database_description = Some(text.to_string());
+        db.meta.default_username = Some(text.to_string());
+        db.meta.custom_data = custom_data(CustomDataValue::String(text.to_string()));
+
         let mut root = db.root_mut();
-        root.add_group().name = text.to_string();
-        root.add_entry().edit(|e| {
-            e.set_unprotected(fields::TITLE, text);
-            e.set_unprotected("Custom", text);
-            e.tags = vec![text.to_string()];
+        root.custom_data = custom_data(CustomDataValue::String(text.to_string()));
+        {
+            let mut group = root.add_group();
+            group.name = text.to_string();
+            group.notes = Some(text.to_string());
+            group.default_autotype_sequence = Some(text.to_string());
+        }
+
+        let mut entry = root.add_entry();
+        entry.edit(|e| {
+            for field in [
+                fields::TITLE,
+                fields::USERNAME,
+                fields::URL,
+                fields::NOTES,
+                "Custom",
+            ] {
+                e.set_unprotected(field, text);
+            }
+            e.set_protected(fields::PASSWORD, text);
+            e.set_protected("Custom protected", text);
+            e.override_url = Some(text.to_string());
+            e.custom_data = custom_data(CustomDataValue::String(text.to_string()));
         });
+        entry.edit_tracking(|e| e.set_unprotected(fields::TITLE, "changed"));
 
         let back = round_trip(&db);
+        let context = format!("{text:?}");
+        let text = Some(text.to_string());
+        assert_eq!(back.meta.database_name, text, "{context}");
+        assert_eq!(back.meta.database_description, text, "{context}");
+        assert_eq!(back.meta.default_username, text, "{context}");
+
         let root = back.root();
+        let group = root.groups().next().expect("group");
+        assert_eq!(Some(group.name.clone()), text, "{context}");
+        assert_eq!(group.notes, text, "{context}");
+        assert_eq!(group.default_autotype_sequence, text, "{context}");
+
         let entry = root.entries().next().expect("entry");
-        assert_eq!(entry.get(fields::TITLE), Some(text), "title {:?}", text);
-        assert_eq!(entry.get("Custom"), Some(text), "field {:?}", text);
-        assert_eq!(entry.tags, vec![text.to_string()], "tag {:?}", text);
+        let old = entry.historical(0).expect("history");
+        for field in [fields::USERNAME, fields::URL, fields::NOTES, "Custom"] {
+            assert_eq!(entry.get(field).map(str::to_string), text, "{field} {context}");
+            assert_eq!(old.get(field).map(str::to_string), text, "old {field} {context}");
+        }
+        assert_eq!(entry.get(fields::TITLE), Some("changed"));
         assert_eq!(
-            root.groups().next().expect("group").name,
+            old.get(fields::TITLE).map(str::to_string),
             text,
-            "group name {:?}",
-            text
+            "old title {context}"
+        );
+        for field in [fields::PASSWORD, "Custom protected"] {
+            assert_eq!(entry.get(field).map(str::to_string), text, "{field} {context}");
+            assert!(entry.fields.get(field).expect("field").is_protected());
+        }
+        assert!(!entry.fields.get(fields::NOTES).expect("field").is_protected());
+        assert_eq!(entry.override_url, text, "{context}");
+
+        let value = text.map(CustomDataValue::String);
+        assert_eq!(
+            custom_data_values(&back),
+            [value.clone(), value.clone(), value],
+            "{context}"
         );
     }
 }

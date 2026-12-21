@@ -261,3 +261,125 @@ fn keepassxc_cli_merges_copies_of_our_vault_without_conflicts() {
         stdout
     );
 }
+
+/// Runs keepassxc-cli with `args`, writes `stdin` to it, and returns its standard output.
+fn keepassxc_cli(args: &[&std::ffi::OsStr], stdin: &str) -> String {
+    let mut child = Command::new("keepassxc-cli")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn keepassxc-cli");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .expect("write to keepassxc-cli");
+    let out = child.wait_with_output().expect("wait keepassxc-cli");
+    assert!(
+        out.status.success(),
+        "keepassxc-cli {:?} failed: {} stderr={}",
+        args,
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("keepassxc-cli output is UTF-8")
+}
+
+/// Field values made only of whitespace, or with whitespace around them.
+const WHITESPACE_FIELDS: [(&str, &str); 5] = [
+    (fields::USERNAME, " "),
+    (fields::URL, "\t"),
+    (fields::NOTES, " \n line \n "),
+    (fields::PASSWORD, "  "),
+    ("Custom", "\n"),
+];
+
+/// KeePassXC reads the whitespace in the values this crate writes.
+#[test_with::executable(keepassxc-cli)]
+fn keepassxc_cli_reads_whitespace_in_our_values() {
+    let mut db = Database::new();
+    db.config.kdf_config = common::fast_aes_kdf();
+    db.root_mut().add_entry().edit(|e| {
+        e.set_unprotected(fields::TITLE, "whitespace");
+        for (field, value) in WHITESPACE_FIELDS {
+            if field == fields::PASSWORD {
+                e.set_protected(field, value);
+            } else {
+                e.set_unprotected(field, value);
+            }
+        }
+    });
+    let bytes = common::save_to_vec(&db, DatabaseKey::new().with_password(common::demo_password()));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("whitespace.kdbx");
+    std::fs::write(&path, &bytes).expect("write vault");
+
+    let password = format!("{}\n", common::demo_password());
+    for (field, value) in WHITESPACE_FIELDS {
+        let shown = keepassxc_cli(
+            &[
+                "show".as_ref(),
+                "-q".as_ref(),
+                "-s".as_ref(),
+                "-a".as_ref(),
+                field.as_ref(),
+                path.as_os_str(),
+                "whitespace".as_ref(),
+            ],
+            &password,
+        );
+        assert_eq!(shown, format!("{value}\n"), "{field}");
+    }
+}
+
+/// This crate reads the whitespace in the values KeePassXC writes.
+#[test_with::executable(keepassxc-cli)]
+fn keepassxc_cli_whitespace_reads_back() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("whitespace.kdbx");
+    let password = common::demo_password();
+
+    keepassxc_cli(
+        &[
+            "db-create".as_ref(),
+            "-q".as_ref(),
+            "-t".as_ref(),
+            "100".as_ref(),
+            "-p".as_ref(),
+            path.as_os_str(),
+        ],
+        &format!("{password}\n{password}\n"),
+    );
+    let field = |name: &str| WHITESPACE_FIELDS.iter().find(|(f, _)| *f == name).unwrap().1;
+    keepassxc_cli(
+        &[
+            "add".as_ref(),
+            "-q".as_ref(),
+            "-u".as_ref(),
+            field(fields::USERNAME).as_ref(),
+            "--url".as_ref(),
+            field(fields::URL).as_ref(),
+            "--notes".as_ref(),
+            field(fields::NOTES).as_ref(),
+            "-p".as_ref(),
+            path.as_os_str(),
+            "whitespace".as_ref(),
+        ],
+        &format!("{password}\n{}\n", field(fields::PASSWORD)),
+    );
+
+    let db = Database::open(
+        &mut File::open(&path).expect("open vault"),
+        DatabaseKey::new().with_password(password),
+    )
+    .expect("parse vault");
+    let root = db.root();
+    let entry = root.entries().next().expect("entry");
+    for name in [fields::USERNAME, fields::URL, fields::NOTES, fields::PASSWORD] {
+        assert_eq!(entry.get(name), Some(field(name)), "{name}");
+    }
+}
