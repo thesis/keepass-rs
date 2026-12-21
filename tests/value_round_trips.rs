@@ -2,6 +2,8 @@
 #![cfg(feature = "save_kdbx4")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use std::collections::HashMap;
+
 use keepass::db::{fields, CustomDataItem, CustomDataValue, Database};
 use keepass::DatabaseKey;
 
@@ -51,38 +53,55 @@ fn whitespace_only_text_survives_a_round_trip() {
     }
 }
 
-/// A custom data string comes back as a string, whatever its text.
-///
-/// One that is also valid base64, the empty string included, comes back as
-/// bytes: `CustomDataValue` is written as plain text either way, and the
-/// reader decodes any text that parses as base64. The format gives no
-/// marker for which was meant, so the fix is on the reader: read every
-/// custom data value as a string, and leave decoding to the caller that
-/// stored bytes, or write binary values with a marker the reader checks.
-#[test]
-#[ignore = "a custom data string that is valid base64 reads back as bytes"]
-fn custom_data_strings_survive_a_round_trip() {
-    for text in ["", "true", "abcd", "{}", "QUJD"] {
-        let mut db = Database::new();
-        db.root_mut().add_entry().edit(|e| {
-            e.custom_data.insert(
-                "key".to_string(),
-                CustomDataItem {
-                    value: Some(CustomDataValue::String(text.to_string())),
-                    last_modification_time: None,
-                },
-            );
-        });
+fn custom_data(value: CustomDataValue) -> HashMap<String, CustomDataItem> {
+    let item = CustomDataItem {
+        value: Some(value),
+        last_modification_time: None,
+    };
+    HashMap::from([("key".to_string(), item)])
+}
 
-        let back = round_trip(&db);
-        let root = back.root();
-        let entry = root.entries().next().expect("entry");
-        let value = entry.custom_data.get("key").and_then(|item| item.value.clone());
+/// The value under "key" in the custom data of the database, its root group and its entry.
+fn custom_data_values(db: &Database) -> [Option<CustomDataValue>; 3] {
+    let value = |cd: &HashMap<String, CustomDataItem>| cd.get("key").and_then(|item| item.value.clone());
+    let root = db.root();
+    let entry = root.entries().next().expect("entry");
+    [
+        value(&db.meta.custom_data),
+        value(&root.custom_data),
+        value(&entry.custom_data),
+    ]
+}
+
+fn database_with_custom_data(value: CustomDataValue) -> Database {
+    let mut db = Database::new();
+    db.meta.custom_data = custom_data(value.clone());
+    let mut root = db.root_mut();
+    root.custom_data = custom_data(value.clone());
+    root.add_entry().edit(|e| e.custom_data = custom_data(value));
+    db
+}
+
+/// A custom data string comes back as a string, whatever its text, also when the text is valid
+/// base64.
+#[test]
+fn custom_data_strings_survive_a_round_trip() {
+    for text in ["", "true", "abcd", "{}", "QUJD", "1000", "plain text", "AQIDBAU="] {
+        let value = CustomDataValue::String(text.to_string());
+        let back = round_trip(&database_with_custom_data(value.clone()));
         assert_eq!(
-            value,
-            Some(CustomDataValue::String(text.to_string())),
-            "{:?}",
-            text
+            custom_data_values(&back),
+            [Some(value.clone()), Some(value.clone()), Some(value)]
         );
     }
+}
+
+/// The file stores custom data as text, so bytes come back as their base64 text.
+#[test]
+fn binary_custom_data_reads_back_as_base64_text() {
+    let back = round_trip(&database_with_custom_data(CustomDataValue::Binary(vec![
+        1, 2, 3, 4, 5,
+    ])));
+    let text = Some(CustomDataValue::String("AQIDBAU=".to_string()));
+    assert_eq!(custom_data_values(&back), [text.clone(), text.clone(), text]);
 }
