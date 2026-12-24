@@ -1,0 +1,34 @@
+---
+name: Fork Seams
+
+# Holds the fork to the differences from upstream that fork/seams
+# lists. See FORK.md.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - kin
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  seams:
+    name: Check the Fork's Seams
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The whole history, so the check can tell that the branch has
+          # merged the upstream base.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: test the check
+        run: sh fork/check-seams-test.sh
+      - name: check the seams
+        run: sh fork/check-seams.sh --fetch

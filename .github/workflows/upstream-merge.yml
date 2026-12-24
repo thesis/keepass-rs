@@ -1,0 +1,84 @@
+---
+name: Upstream Merge
+
+# Every week, merges upstream's master into this branch on the runner
+# and tests the result. The run fails when upstream has commits the fork
+# has not merged and the merge conflicts, the seams no longer hold, or
+# the tests fail. Nothing is pushed: FORK.md says how to take the merge.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_URL: https://github.com/sseemayer/keepass-rs.git
+  RUSTFLAGS: -D warnings -A deprecated
+
+jobs:
+  merge:
+    name: Merge Upstream and Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: fetch upstream
+        id: upstream
+        run: |
+          git fetch --no-tags "$UPSTREAM_URL" master
+          head=$(git rev-parse FETCH_HEAD)
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$head" HEAD; then
+            echo "Upstream is at $head, which this branch has merged." >> "$GITHUB_STEP_SUMMARY"
+            echo "behind=false" >> "$GITHUB_OUTPUT"
+          else
+            count=$(git rev-list --count "HEAD..$head")
+            echo "Upstream is at $head, $count commits ahead of this branch." >> "$GITHUB_STEP_SUMMARY"
+            echo "behind=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: merge upstream
+        id: merge
+        if: steps.upstream.outputs.behind == 'true'
+        env:
+          UPSTREAM_HEAD: ${{ steps.upstream.outputs.head }}
+        run: |
+          git config user.name "upstream merge"
+          git config user.email "upstream-merge@example.invalid"
+          if ! git merge --no-ff --no-edit "$UPSTREAM_HEAD"; then
+            {
+              echo "The merge of upstream $UPSTREAM_HEAD conflicts in:"
+              echo
+              git diff --name-only --diff-filter=U | sed 's/^/* /'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::merging upstream $UPSTREAM_HEAD conflicts"
+            exit 1
+          fi
+          sed -i "s/^[0-9a-f]\{40\}$/$UPSTREAM_HEAD/" fork/upstream-base
+          echo "Upstream $UPSTREAM_HEAD merges without conflict." >> "$GITHUB_STEP_SUMMARY"
+
+      # The seams, measured against the new base. A failure here fails the
+      # run but does not stop the tests: the merge may still work, with
+      # budgets to adjust.
+      - name: check the seams against the new base
+        if: steps.merge.outcome == 'success'
+        run: sh fork/check-seams.sh
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        if: always() && steps.merge.outcome == 'success'
+        with:
+          toolchain: stable
+
+      - name: run cargo test on the merge
+        if: always() && steps.merge.outcome == 'success'
+        run: cargo test --all-features
