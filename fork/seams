@@ -93,3 +93,4 @@ fork-only  fork/upstream-base             the upstream commit last merged
 fork-only  fork/seams                     this list
 fork-only  fork/check-seams.sh            the check that enforces this list
 fork-only  fork/check-seams-test.sh       tests for the check
+fork-only  .github/workflows/fork-seams.yml      runs the check and its tests
