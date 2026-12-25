@@ -1,4 +1,4 @@
-//! Checks that opening a database leaves no copy of its secrets in freed memory.
+//! Checks that opening or saving a database leaves no copy of its secrets in freed memory.
 #![cfg(feature = "save_kdbx4")]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
@@ -7,6 +7,8 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     convert::TryInto,
+    hint::black_box,
+    io::Read,
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -17,10 +19,12 @@ use chacha20::{
 use hmac::{Hmac, KeyInit, Mac};
 use keepass::{
     config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
-    db::fields,
+    db::{fields, Value},
     Database, DatabaseKey, TransformedKey,
 };
 use sha2::{Digest, Sha256, Sha512};
+
+mod common;
 
 thread_local! {
     static RECORDING: Cell<bool> = const { Cell::new(false) };
@@ -95,8 +99,12 @@ fn database(inner: InnerCipherConfig, compression: CompressionConfig) -> Databas
 }
 
 fn new_key() -> DatabaseKey {
-    let password: String = (0..4).map(|_| rand::random::<char>()).collect();
-    DatabaseKey::new().with_password(&password)
+    DatabaseKey::new().with_password(&common::new_password())
+}
+
+fn transformed_key(file: &[u8], key: &DatabaseKey) -> TransformedKey {
+    let (_, transformed) = Database::open_capturing_key(&mut &file[..], key.clone()).unwrap();
+    transformed.unwrap()
 }
 
 fn save(db: &Database, key: &DatabaseKey) -> (Vec<u8>, TransformedKey) {
@@ -105,7 +113,18 @@ fn save(db: &Database, key: &DatabaseKey) -> (Vec<u8>, TransformedKey) {
     (file, captured.into_parts().0)
 }
 
-/// A KDBX4 file taken apart, with ChaCha20 as its outer cipher.
+/// Whether `haystack` has a gzip stream that starts with `plain` when it is decompressed.
+fn contains_gzipped(haystack: &[u8], plain: &[u8]) -> bool {
+    (0..haystack.len())
+        .filter(|&at| haystack[at..].starts_with(&[0x1f, 0x8b, 8]))
+        .any(|at| {
+            let mut start = vec![0; plain.len()];
+            let mut stream = flate2::bufread::GzDecoder::new(&haystack[at..]);
+            stream.read_exact(&mut start).is_ok() && start == plain
+        })
+}
+
+/// A KDBX4 file taken apart. Its payload can be read when ChaCha20 is the outer cipher.
 struct Sealed {
     /// The outer header, its hash and its HMAC.
     head: Vec<u8>,
@@ -115,8 +134,8 @@ struct Sealed {
 }
 
 impl Sealed {
-    /// Returns the decrypted payload too, as the file has it: perhaps compressed.
-    fn open(file: &[u8], transformed: &TransformedKey) -> (Self, Vec<u8>) {
+    /// Returns the encrypted payload too.
+    fn parse(file: &[u8], transformed: &TransformedKey) -> (Self, Vec<u8>) {
         let mut fields = HashMap::new();
         let mut at = 12;
         loop {
@@ -144,6 +163,12 @@ impl Sealed {
             payload.extend_from_slice(&file[at + 36..at + 36 + len]);
             at += 36 + len;
         }
+        (sealed, payload)
+    }
+
+    /// Returns the decrypted payload too, as the file has it: perhaps compressed.
+    fn open(file: &[u8], transformed: &TransformedKey) -> (Self, Vec<u8>) {
+        let (sealed, mut payload) = Self::parse(file, transformed);
         sealed.outer_cipher().apply_keystream(&mut payload);
         (sealed, payload)
     }
@@ -170,6 +195,19 @@ impl Sealed {
     }
 }
 
+fn decompress(payload: Vec<u8>, compression: &CompressionConfig) -> Vec<u8> {
+    let mut plain = Vec::new();
+    match compression {
+        CompressionConfig::GZip => {
+            flate2::bufread::GzDecoder::new(&payload[..])
+                .read_to_end(&mut plain)
+                .unwrap();
+            plain
+        }
+        _ => payload,
+    }
+}
+
 /// The inner stream key in a decompressed payload, which starts with the stream's ID.
 fn inner_stream_key(payload: &[u8]) -> &[u8] {
     assert_eq!(payload[..5], [1, 4, 0, 0, 0]);
@@ -191,13 +229,14 @@ fn assert_no_canary(freed: &[u8], what: &str) {
 #[test]
 fn recorder_sees_freed_and_grown_blocks() {
     assert!(contains(
-        &freed_by(|| drop(CANARY.to_string())),
+        &freed_by(|| drop(black_box(CANARY.to_string()))),
         CANARY.as_bytes()
     ));
 
-    let mut kept = CANARY.to_string();
+    let mut kept = black_box(CANARY.to_string());
     kept.shrink_to_fit();
     let freed = freed_by(|| kept.push('!'));
+    black_box(kept);
     assert!(contains(&freed, CANARY.as_bytes()));
 }
 
@@ -226,7 +265,7 @@ fn opening_leaves_no_copy_of_a_protected_value() {
 
 /// The document that serde reads has a token in place of the password, and the token is longer.
 #[test]
-fn cancellable_open_leaves_no_copy_of_the_document() {
+fn opening_leaves_no_copy_of_the_document() {
     let mut db = database(InnerCipherConfig::ChaCha20, CompressionConfig::None);
     db.root_mut().add_entry().edit(|e| {
         e.set_protected(fields::PASSWORD, "p".repeat(23));
@@ -239,29 +278,63 @@ fn cancellable_open_leaves_no_copy_of_the_document() {
     // The XML reader takes one tag or text at a time, so only a copy of the document has this.
     let markup = b"</Key><Value";
     assert!(contains(&payload, markup));
-    let [_, (open, freed)] = freed_by_opens(&file, &key, &transformed);
-    assert!(!contains(&freed, markup), "{}", open);
+    for (open, freed) in freed_by_opens(&file, &key, &transformed) {
+        assert!(!contains(&freed, markup), "{}", open);
+    }
 }
 
+/// The payload has the inner stream key at its start, and attachments in the clear. A small one
+/// stays whole in the window of a gzip stream, and a large one makes a buffer grow.
 #[test]
-fn opening_leaves_no_copy_of_the_inner_stream_key() {
+fn no_copy_of_the_payload_is_left() {
     for inner in [InnerCipherConfig::ChaCha20, InnerCipherConfig::Salsa20] {
-        let mut db = database(inner.clone(), CompressionConfig::None);
-        db.root_mut()
-            .add_entry()
-            .edit(|e| e.set_protected(fields::PASSWORD, CANARY));
-        let key = new_key();
-        let (file, transformed) = save(&db, &key);
-        let (_, payload) = Sealed::open(&file, &transformed);
-        for (open, freed) in freed_by_opens(&file, &key, &transformed) {
-            assert!(
-                !contains(&freed, inner_stream_key(&payload)),
-                "{}, {:?}",
-                open,
-                inner
-            );
+        for compression in [CompressionConfig::None, CompressionConfig::GZip] {
+            for fillers in [0, 50] {
+                let what = format!("{:?}, {:?}, {} fillers", inner, compression, fillers);
+                let mut db = database(inner.clone(), compression.clone());
+                let mut root = db.root_mut();
+                let mut entry = root.add_entry();
+                entry.add_attachment("a", Value::protected(CANARY.as_bytes().to_vec()));
+                for n in 0..fillers {
+                    let filler = common::new_bytes(5000);
+                    entry.add_attachment(format!("{}", n), Value::protected(filler));
+                }
+
+                let key = new_key();
+                let mut file = Vec::new();
+                let freed_by_save = freed_by(|| db.save(&mut file, key.clone()).unwrap());
+                let transformed = transformed_key(&file, &key);
+                let payload = decompress(Sealed::open(&file, &transformed).1, &compression);
+
+                let [open, cancellable] = freed_by_opens(&file, &key, &transformed);
+                for (work, freed) in [("save", freed_by_save), open, cancellable] {
+                    let what = format!("{}, {}", work, what);
+                    assert!(!contains(&freed, inner_stream_key(&payload)), "key, {}", what);
+                    assert!(!contains_gzipped(&freed, &payload[..64]), "compressed, {}", what);
+                    assert_no_canary(&freed, &what);
+                }
+            }
         }
     }
+}
+
+/// The file has its XML compressed, in blocks that each come with a hash. The first block is the
+/// ten bytes of a gzip header, and only the payload has its hash.
+#[test]
+fn opening_a_kdbx3_file_leaves_no_copy_of_its_payload() {
+    let name = "test_db_kdbx3_with_chacha20_protected_fields.kdbx";
+    let file = std::fs::read(format!("tests/resources/{}", name)).unwrap();
+    let key = common::fixture_key(name);
+    let xml = Database::get_xml(&mut &file[..], key.clone()).unwrap();
+    // From inside one tag to inside another, which only a copy of the document has.
+    let tag = xml.windows(6).position(|w| w == b"</Key>").unwrap();
+    let markup = &xml[tag..tag + 20];
+    let block_hash = Sha256::digest([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]);
+
+    let freed = freed_by(|| drop(Database::open(&mut &file[..], key).unwrap()));
+    assert!(!contains(&freed, &block_hash));
+    assert!(!contains(&freed, markup));
+    assert!(!contains_gzipped(&freed, &xml[..64]));
 }
 
 /// An attachment in `Meta/Binaries`, where a KDBX3 file has them.
@@ -273,24 +346,31 @@ fn opening_leaves_no_copy_of_a_protected_xml_attachment() {
     let (file, transformed) = save(&db, &key);
     let (sealed, payload) = Sealed::open(&file, &transformed);
 
-    let mut value = CANARY.as_bytes().to_vec();
-    let hash = Sha512::digest(inner_stream_key(&payload));
-    ChaCha20::new_from_slices(&hash[..32], &hash[32..44])
-        .unwrap()
-        .apply_keystream(&mut value);
-    let binaries = format!(
-        r#"<Meta><Binaries><Binary ID="0" Protected="True">{}</Binary></Binaries>"#,
-        STANDARD.encode(value)
-    );
-    let meta = payload.windows(6).position(|w| w == b"<Meta>").unwrap();
-    let file = sealed.seal([&payload[..meta], binaries.as_bytes(), &payload[meta + 6..]].concat());
+    let mut compressed = Vec::new();
+    flate2::bufread::GzEncoder::new(CANARY.as_bytes(), flate2::Compression::default())
+        .read_to_end(&mut compressed)
+        .unwrap();
+    for (mut value, attribute) in [(CANARY.as_bytes().to_vec(), "False"), (compressed, "True")] {
+        let hash = Sha512::digest(inner_stream_key(&payload));
+        ChaCha20::new_from_slices(&hash[..32], &hash[32..44])
+            .unwrap()
+            .apply_keystream(&mut value);
+        let binaries = format!(
+            r#"<Meta><Binaries><Binary ID="0" Compressed="{}" Protected="True">{}</Binary></Binaries>"#,
+            attribute,
+            STANDARD.encode(value)
+        );
+        let meta = payload.windows(6).position(|w| w == b"<Meta>").unwrap();
+        let file = sealed.seal([&payload[..meta], binaries.as_bytes(), &payload[meta + 6..]].concat());
 
-    let opened = Database::open(&mut &file[..], key.clone()).unwrap();
-    let data = &opened.iter_all_attachments().next().unwrap().data;
-    assert!(data.is_protected());
-    assert_eq!(data.get(), CANARY.as_bytes());
+        let opened = Database::open(&mut &file[..], key.clone()).unwrap();
+        let data = &opened.iter_all_attachments().next().unwrap().data;
+        assert!(data.is_protected());
+        assert_eq!(data.get(), CANARY.as_bytes());
 
-    for (open, freed) in freed_by_opens(&file, &key, &transformed) {
-        assert_no_canary(&freed, open);
+        for (open, freed) in freed_by_opens(&file, &key, &transformed) {
+            assert_no_canary(&freed, open);
+            assert!(!contains_gzipped(&freed, CANARY.as_bytes()), "{}", open);
+        }
     }
 }

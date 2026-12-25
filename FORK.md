@@ -197,8 +197,8 @@ random password.
   existing open runs the same steps with a check that never cancels.
 - **Wiping**: on every exit, the cancellable open zeroes the decrypted
   payload, the decompressed payload and the inner stream key. The other
-  KDBX4 opens share that code and zero the same buffers, though they
-  still pass the XML on as a copy that is not zeroed. In the cancellable
+  KDBX4 opens share that code and zero the same buffers, and the copy of
+  the XML that they pass on. In the cancellable
   open the attachments move into the `Database` instead of being cloned,
   and the XML is parsed where it sits.
 
@@ -233,7 +233,8 @@ resolves.
 
 `tests/no_plain_copies.rs` opens a database under an allocator that
 records every block as it is freed, and looks there for the protected
-values, the document and the inner stream key.
+values, the document, the payload and its key. It does the same for a
+save.
 
 The inner stream key opens every protected value. It sits in a KDBX4
 file's decrypted payload, next to the XML that holds them. The parser
@@ -241,16 +242,24 @@ copies it into a buffer that is zeroed on drop and zeroes it in the
 payload at once. The hashes and ciphers that take the key zero their
 state on drop, which needs the `zeroize` features `Cargo.toml` turns on.
 
-What still leaves copies in freed memory:
+The rest of the payload matters too: it has the attachments in the clear,
+also those a file marks protected. `src/wiping.rs` (new) has the buffers
+and gzip streams that handle a payload, on save and on open, and for
+KDBX3 as for KDBX4. A buffer zeroes its old allocation when it grows. A
+gzip stream is reset before it is dropped, since miniz_oxide zeroes its
+window and its tables on a reset and not on a drop. `flate2`'s gzip
+encoders have no reset, so the save compresses with the deflate encoder
+and writes the gzip header and trailer itself.
 
-- gunzip's window, 32 KiB, for a compressed file. It can hold the inner
-  stream key, and an attachment that a KDBX4 file marks protected, since
-  the payload has attachments in the clear.
-- The buffers that build a payload on save. They hold the same.
-- The KDBX3 open. It shares the XML code, but its decrypted payload is in
-  plain vectors. The file's header carries the inner stream key beside
-  it, not encrypted, so that payload is as good as the values in it.
-  The buffers that decompress an attachment are plain too.
+What still leaves copies in freed memory or on the stack:
+
+- The attachments and the other text that a file does not mark
+  protected, once they are in the `Database`, and the XML that a save
+  writes. The XML has protected values encrypted.
+- The outer ciphers' state and their copy of the master key.
+- The master and HMAC keys that a save or a KDBX3 open derives, which are
+  arrays on the stack.
+- The KDB (KeePass 1) open, which wipes nothing.
 
 ## Timestamps: jiff, not chrono
 

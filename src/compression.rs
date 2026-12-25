@@ -1,16 +1,10 @@
-use flate2::read::GzDecoder;
-#[cfg(feature = "save_kdbx4")]
-use flate2::write::GzEncoder;
-#[cfg(feature = "save_kdbx4")]
-use flate2::Compression as Flate2Compression;
 use std::convert::TryInto;
 use std::io::Read;
-#[cfg(feature = "save_kdbx4")]
-use std::io::Write;
 
 use zeroize::Zeroizing;
 
 use crate::cancel::{Cancel, Cancelled, CHUNK};
+use crate::wiping;
 
 pub trait Compression {
     #[cfg(feature = "save_kdbx4")]
@@ -35,18 +29,10 @@ pub struct GZipCompression;
 impl Compression for GZipCompression {
     #[cfg(feature = "save_kdbx4")]
     fn compress(&self, in_buffer: &[u8]) -> Result<Vec<u8>, std::io::Error> {
-        let mut res = Vec::new();
-        let mut encoder = GzEncoder::new(&mut res, Flate2Compression::default());
-        encoder.write_all(in_buffer)?;
-        encoder.flush()?;
-        encoder.finish()?;
-        Ok(res)
+        Ok(std::mem::take(&mut *wiping::gzip(in_buffer)?))
     }
     fn decompress(&self, in_buffer: &[u8]) -> Result<Vec<u8>, std::io::Error> {
-        let mut res = Vec::new();
-        let mut decoder = GzDecoder::new(in_buffer);
-        decoder.read_to_end(&mut res)?;
-        Ok(res)
+        Ok(std::mem::take(&mut *wiping::gunzip(in_buffer)?))
     }
 }
 
@@ -59,9 +45,8 @@ pub(crate) enum DecompressError {
 /// Decompresses a gzip stream as [`GZipCompression::decompress`] does,
 /// consulting `cancel` before each [`CHUNK`] of output.
 ///
-/// The output is sized up front from the length the gzip trailer gives,
-/// so it does not grow by reallocation, which would leave freed copies of
-/// the plaintext behind, unless that length is wrong.
+/// The output is sized up front from the length the gzip trailer gives. It
+/// grows only when that length is wrong.
 pub(crate) fn gunzip_cancellable(
     in_buffer: &[u8],
     cancel: &Cancel<'_>,
@@ -80,7 +65,7 @@ pub(crate) fn gunzip_cancellable(
         .min(in_buffer.len().saturating_mul(1032))
         .saturating_add(1);
     let mut out = Zeroizing::new(Vec::with_capacity(capacity));
-    let mut decoder = GzDecoder::new(in_buffer);
+    let mut decoder = wiping::Gunzip::new(in_buffer);
     loop {
         cancel
             .checkpoint()
@@ -90,6 +75,7 @@ pub(crate) fn gunzip_cancellable(
         // only when the declared length was short.
         let room = out.capacity() - start;
         let len = if room > 0 { room.min(CHUNK) } else { CHUNK };
+        wiping::reserve(&mut out, len);
         out.resize(start + len, 0);
         let mut filled = 0;
         while let Some(rest) = out.get_mut(start + filled..start + len) {

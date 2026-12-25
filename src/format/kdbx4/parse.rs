@@ -40,7 +40,12 @@ pub(crate) enum Kdbx4KeySource<'a> {
     Transformed(&'a [u8; 32]),
 }
 
-type DecryptedKdbx4 = (DatabaseConfig, Vec<Value<Vec<u8>>>, Box<dyn Cipher>, Vec<u8>);
+type DecryptedKdbx4 = (
+    DatabaseConfig,
+    Vec<Value<Vec<u8>>>,
+    Box<dyn Cipher>,
+    Zeroizing<Vec<u8>>,
+);
 
 /// Open, decrypt and parse a KeePass database from a source and key elements
 pub(crate) fn parse_kdbx4(data: &[u8], db_key: &DatabaseKey) -> Result<Database, DatabaseOpenError> {
@@ -149,6 +154,7 @@ fn decrypt_kdbx4_inner(
         .get(decrypted.body_start..)
         .ok_or(DatabaseOpenError::UnexpectedEof)?
         .to_vec();
+    let xml = Zeroizing::new(xml);
 
     Ok((
         (
