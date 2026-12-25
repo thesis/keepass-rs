@@ -11,6 +11,7 @@ use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 pub(crate) mod ciphers;
 pub(crate) mod kdf;
@@ -51,6 +52,31 @@ pub(crate) fn calculate_sha256(elements: &[&[u8]]) -> GenericArray<u8, U32> {
     }
 
     digest.finalize()
+}
+
+/// A key, in a heap block that is zeroed before it is freed. A move copies the pointer alone.
+pub(crate) type SecretKey<Size = U32> = Box<Zeroizing<GenericArray<u8, Size>>>;
+
+/// [`calculate_sha256`], for a hash that is a key.
+pub(crate) fn derive_sha256(elements: &[&[u8]]) -> SecretKey {
+    derive::<Sha256>(elements)
+}
+
+/// [`calculate_sha512`], for a hash that is a key.
+pub(crate) fn derive_sha512(elements: &[&[u8]]) -> SecretKey<U64> {
+    derive::<Sha512>(elements)
+}
+
+fn derive<D: Digest>(elements: &[&[u8]]) -> SecretKey<D::OutputSize> {
+    let mut digest = D::new();
+
+    for element in elements {
+        digest.update(element);
+    }
+
+    let mut key = SecretKey::default();
+    digest.finalize_into(&mut key);
+    key
 }
 
 pub(crate) fn calculate_sha512(elements: &[&[u8]]) -> GenericArray<u8, U64> {

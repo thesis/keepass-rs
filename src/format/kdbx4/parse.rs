@@ -13,6 +13,7 @@ use crate::{
     crypt::{
         self,
         ciphers::{decrypt_outer_in_place, Cipher, InPlaceDecryptError},
+        SecretKey,
     },
     db::{Database, DatabaseFormatError, DatabaseOpenError, Value},
     format::{
@@ -28,6 +29,7 @@ use crate::{
         DatabaseVersion,
     },
     key::{DatabaseKey, DatabaseKeyError},
+    wiping::wipe_stack_after,
 };
 
 use super::KDBX4InnerHeader;
@@ -59,7 +61,7 @@ pub(crate) fn parse_kdbx4(data: &[u8], db_key: &DatabaseKey) -> Result<Database,
 pub(crate) fn parse_kdbx4_capturing(
     data: &[u8],
     db_key: &DatabaseKey,
-) -> Result<(Database, Zeroizing<[u8; 32]>), DatabaseOpenError> {
+) -> Result<(Database, SecretKey), DatabaseOpenError> {
     let (decrypted, key) = decrypt_kdbx4_inner(data, Kdbx4KeySource::Derive(db_key))?;
     Ok((db_from_decrypted(decrypted)?, key))
 }
@@ -145,7 +147,7 @@ pub(crate) fn decrypt_kdbx4(data: &[u8], db_key: &DatabaseKey) -> Result<Decrypt
 fn decrypt_kdbx4_inner(
     data: &[u8],
     key_source: Kdbx4KeySource<'_>,
-) -> Result<(DecryptedKdbx4, Zeroizing<[u8; 32]>), DatabaseOpenError> {
+) -> Result<(DecryptedKdbx4, SecretKey), DatabaseOpenError> {
     let (decrypted, transformed_key) = decrypt_kdbx4_payload(data, key_source, &Cancel::never())?;
 
     // after inner header is one XML document
@@ -187,7 +189,15 @@ fn decrypt_kdbx4_payload(
     data: &[u8],
     key_source: Kdbx4KeySource<'_>,
     cancel: &Cancel<'_>,
-) -> Result<(Kdbx4Payload, Zeroizing<[u8; 32]>), DatabaseOpenError> {
+) -> Result<(Kdbx4Payload, SecretKey), DatabaseOpenError> {
+    wipe_stack_after(|| decrypt_with_key_source(data, key_source, cancel))
+}
+
+fn decrypt_with_key_source(
+    data: &[u8],
+    key_source: Kdbx4KeySource<'_>,
+    cancel: &Cancel<'_>,
+) -> Result<(Kdbx4Payload, SecretKey), DatabaseOpenError> {
     let version = DatabaseVersion::parse(data)?;
 
     // parse header
@@ -223,7 +233,7 @@ fn decrypt_kdbx4_payload(
 
     // obtain the 32-byte transformed key — by running the KDF (the expensive
     // step) or from a previously-captured value.
-    let transformed_key: Zeroizing<[u8; 32]> = match key_source {
+    let transformed_key: SecretKey = match key_source {
         Kdbx4KeySource::Derive(db_key) => {
             #[cfg(feature = "challenge_response")]
             let db_key = db_key.clone().perform_challenge(&outer_header.kdf_seed)?;
@@ -231,23 +241,23 @@ fn decrypt_kdbx4_payload(
             // derive master key from composite key, transform_seed, transform_rounds and master_seed
             let key_elements = db_key.get_key_elements()?;
             let key_elements: Vec<&[u8]> = key_elements.iter().map(|v| &v[..]).collect();
-            let composite_key = crypt::calculate_sha256(&key_elements);
-            let derived = outer_header
+            let composite_key = crypt::derive_sha256(&key_elements);
+            outer_header
                 .kdf_config
                 .get_kdf_seeded(&outer_header.kdf_seed)
-                .transform_key(&composite_key)?;
-            let mut bytes = Zeroizing::new([0u8; 32]);
-            bytes.copy_from_slice(derived.as_ref());
-            bytes
+                .transform_key(&composite_key)?
         }
-        Kdbx4KeySource::Transformed(tk) => Zeroizing::new(*tk),
+        Kdbx4KeySource::Transformed(tk) => {
+            let mut key = SecretKey::default();
+            key.copy_from_slice(tk);
+            key
+        }
     };
 
-    let mut master_key =
-        crypt::calculate_sha256(&[outer_header.master_seed.as_ref(), transformed_key.as_slice()]);
+    let master_key = crypt::derive_sha256(&[outer_header.master_seed.as_ref(), transformed_key.as_slice()]);
 
     // verify credentials
-    let mut hmac_key = crypt::calculate_sha512(&[
+    let hmac_key = crypt::derive_sha512(&[
         &outer_header.master_seed,
         transformed_key.as_slice(),
         &hmac_block_stream::HMAC_KEY_END,
@@ -265,7 +275,7 @@ fn decrypt_kdbx4_payload(
 
     // read encrypted payload from hmac-verified block stream
     let block_data = hmac_block_stream::read_hmac_block_stream(hmac_block_stream, &hmac_key, cancel);
-    hmac_key.as_mut_slice().zeroize();
+    drop(hmac_key);
     let mut decrypted = Zeroizing::new(block_data.map_err(|e| match e {
         BlockStreamError::Cancelled => DatabaseOpenError::Cancelled,
         e => DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::BlockStream(e))),
@@ -279,7 +289,7 @@ fn decrypt_kdbx4_payload(
         &mut decrypted,
         cancel,
     );
-    master_key.as_mut_slice().zeroize();
+    drop(master_key);
     let plaintext_len = plaintext_len.map_err(|e| match e {
         InPlaceDecryptError::Cryptography(e) => DatabaseOpenError::Cryptography(e),
         InPlaceDecryptError::Cancelled => DatabaseOpenError::Cancelled,

@@ -12,7 +12,35 @@ use std::{
 use flate2::bufread::GzDecoder;
 #[cfg(feature = "save_kdbx4")]
 use flate2::{bufread::DeflateEncoder, Compression, Crc};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
+
+/// Runs `work`, then zeroes the stack it used.
+///
+/// The hash and HMAC crates leave copies of a key in their stack frames, and so can the compiler
+/// when it spills registers. This does not reach the caller's frame, so `work` should return a key
+/// in a box.
+pub(crate) fn wipe_stack_after<T>(work: impl FnOnce() -> T) -> T {
+    // The copies lie up to 6 KiB deep in a release build. In a debug build Argon2 takes 100.
+    const DEPTH: usize = if cfg!(debug_assertions) {
+        128 << 10
+    } else {
+        32 << 10
+    };
+
+    #[inline(never)]
+    fn run<T>(work: impl FnOnce() -> T) -> T {
+        work()
+    }
+
+    #[inline(never)]
+    fn wipe() {
+        [0u8; DEPTH].zeroize();
+    }
+
+    let result = run(work);
+    wipe();
+    result
+}
 
 /// Make room for `additional` more bytes in `buf`. When that takes a new allocation, the old one is
 /// zeroed before it is freed, which `Vec` does not do.

@@ -1,9 +1,10 @@
 use crate::{
     config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
-    crypt::{calculate_sha256, ciphers::Cipher},
+    crypt::{calculate_sha256, ciphers::Cipher, derive_sha256},
     db::{Database, DatabaseFormatError, DatabaseOpenError},
     format::{get_slice, DatabaseVersion},
     key::{DatabaseKey, DatabaseKeyError},
+    wiping::wipe_stack_after,
 };
 
 use byteorder::{ByteOrder, LittleEndian};
@@ -217,6 +218,14 @@ pub(crate) fn decrypt_kdbx3(
     data: &[u8],
     db_key: &DatabaseKey,
 ) -> Result<(DatabaseConfig, Box<dyn Cipher>, Zeroizing<Vec<u8>>), DatabaseOpenError> {
+    wipe_stack_after(|| decrypt_with_key(data, db_key))
+}
+
+#[allow(clippy::type_complexity)]
+fn decrypt_with_key(
+    data: &[u8],
+    db_key: &DatabaseKey,
+) -> Result<(DatabaseConfig, Box<dyn Cipher>, Zeroizing<Vec<u8>>), DatabaseOpenError> {
     let version = DatabaseVersion::parse(data)?;
     let header = parse_outer_header(data)
         .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(Kdbx3OpenError::OuterHeader(e))))?;
@@ -243,7 +252,7 @@ pub(crate) fn decrypt_kdbx3(
     // derive master key from composite key, transform_seed, transform_rounds and master_seed
     let key_elements = db_key.get_key_elements()?;
     let key_elements: Vec<&[u8]> = key_elements.iter().map(|v| &v[..]).collect();
-    let composite_key = calculate_sha256(&key_elements);
+    let composite_key = derive_sha256(&key_elements);
 
     // transform the key
     let transformed_key = config
@@ -251,7 +260,7 @@ pub(crate) fn decrypt_kdbx3(
         .get_kdf_seeded(&header.transform_seed)
         .transform_key(&composite_key)?;
 
-    let master_key = calculate_sha256(&[header.master_seed.as_ref(), &transformed_key]);
+    let master_key = derive_sha256(&[header.master_seed.as_ref(), transformed_key.as_slice()]);
 
     // Decrypt payload
     let payload = Zeroizing::new(

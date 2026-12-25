@@ -3,15 +3,12 @@ use std::convert::TryInto;
 use aes::Aes256;
 use cipher::{BlockCipherEncrypt, KeyInit};
 use hybrid_array::{typenum::U32, Array as GenericArray};
-use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
 
-use super::CryptographyError;
+use super::{CryptographyError, SecretKey};
 
 pub(crate) trait Kdf {
-    fn transform_key(
-        &self,
-        composite_key: &GenericArray<u8, U32>,
-    ) -> Result<GenericArray<u8, U32>, CryptographyError>;
+    fn transform_key(&self, composite_key: &GenericArray<u8, U32>) -> Result<SecretKey, CryptographyError>;
 }
 
 pub struct AesKdf {
@@ -21,10 +18,7 @@ pub struct AesKdf {
 
 impl Kdf for AesKdf {
     #[allow(clippy::indexing_slicing)] // Slicing is safe because composite_key is always 32 bytes
-    fn transform_key(
-        &self,
-        composite_key: &GenericArray<u8, U32>,
-    ) -> Result<GenericArray<u8, U32>, CryptographyError> {
+    fn transform_key(&self, composite_key: &GenericArray<u8, U32>) -> Result<SecretKey, CryptographyError> {
         let seed_arr = self
             .seed
             .as_slice()
@@ -42,12 +36,10 @@ impl Kdf for AesKdf {
             cipher.encrypt_block(&mut block2);
         }
 
-        let mut digest = Sha256::new();
-
-        digest.update(block1);
-        digest.update(block2);
-
-        Ok(digest.finalize())
+        let key = super::derive_sha256(&[&block1, &block2]);
+        block1.zeroize();
+        block2.zeroize();
+        Ok(key)
     }
 }
 
@@ -61,10 +53,7 @@ pub struct Argon2Kdf {
 }
 
 impl Kdf for Argon2Kdf {
-    fn transform_key(
-        &self,
-        composite_key: &GenericArray<u8, U32>,
-    ) -> Result<GenericArray<u8, U32>, CryptographyError> {
+    fn transform_key(&self, composite_key: &GenericArray<u8, U32>) -> Result<SecretKey, CryptographyError> {
         // Disable Argon2 multithreading on wasm32 targets to avoid panics on platforms without thread support.
         let thread_mode = if cfg!(target_arch = "wasm32") {
             argon2::ThreadMode::Sequential
@@ -84,11 +73,11 @@ impl Kdf for Argon2Kdf {
             version: self.version,
         };
 
-        let key = argon2::hash_raw(composite_key, &self.salt, &config)?;
+        let hash = Zeroizing::new(argon2::hash_raw(composite_key, &self.salt, &config)?);
 
-        key.as_slice()
-            .try_into()
-            .map_err(|_| CryptographyError::InvalidLength(cipher::InvalidLength))
+        let mut key = SecretKey::default();
+        key.copy_from_slice(&hash);
+        Ok(key)
     }
 }
 

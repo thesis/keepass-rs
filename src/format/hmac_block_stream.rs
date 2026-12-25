@@ -5,7 +5,10 @@ use hybrid_array::{typenum::U64, Array as GenericArray};
 use sha2::Sha256;
 use thiserror::Error;
 
-use crate::cancel::{Cancel, Cancelled, CHUNK};
+use crate::{
+    cancel::{Cancel, Cancelled, CHUNK},
+    crypt::SecretKey,
+};
 
 pub const HMAC_KEY_END: [u8; 1] = hex!("01");
 
@@ -117,10 +120,10 @@ pub(crate) fn write_hmac_block_stream(data: &[u8], key: &GenericArray<u8, U64>) 
     out
 }
 
-pub(crate) fn get_hmac_block_key(block_index: u64, key: &GenericArray<u8, U64>) -> GenericArray<u8, U64> {
+pub(crate) fn get_hmac_block_key(block_index: u64, key: &GenericArray<u8, U64>) -> SecretKey<U64> {
     let mut buf = [0u8; 8];
     LittleEndian::write_u64(&mut buf, block_index);
-    crate::crypt::calculate_sha512(&[&buf, key])
+    crate::crypt::derive_sha512(&[&buf, key])
 }
 
 /// Errors reading from the HMAC block stream

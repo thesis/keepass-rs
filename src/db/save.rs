@@ -63,7 +63,7 @@ impl Database {
             DatabaseVersion::KDB4(_) => {
                 let (transformed, kdf_seed) = dump_kdbx4_capturing(self, &key, destination)?;
                 Ok(CapturedKdf::from_parts(
-                    TransformedKey::from_bytes(*transformed)?,
+                    TransformedKey::from_derived(&transformed)?,
                     kdf_seed,
                     self.config.kdf_config.clone(),
                 ))
