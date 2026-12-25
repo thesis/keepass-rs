@@ -62,7 +62,8 @@ impl Cipher for AES256Cipher {
         Ok(ciphertext)
     }
     fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptographyError> {
-        let mut out = vec![0; ciphertext.len()];
+        // With a padding error the plaintext is dropped here, and zeroed.
+        let mut out = Zeroizing::new(vec![0; ciphertext.len()]);
 
         let cipher = Aes256CbcDecryptor::new_from_slices(&self.key[..], &self.iv[..])?;
 
@@ -70,7 +71,7 @@ impl Cipher for AES256Cipher {
 
         out.truncate(len);
 
-        Ok(out)
+        Ok(std::mem::take(&mut *out))
     }
 
     #[cfg(feature = "save_kdbx4")]
@@ -114,9 +115,10 @@ impl Cipher for TwofishCipher {
     fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptographyError> {
         let cipher = TwofishCbcDecryptor::new_from_slices(&self.key, &self.iv)?;
 
-        let mut buf = ciphertext.to_vec();
+        // With a padding error the plaintext is dropped here, and zeroed.
+        let mut buf = Zeroizing::new(ciphertext.to_vec());
         cipher.decrypt_padded::<twofish::cipher::block_padding::Pkcs7>(&mut buf)?;
-        Ok(buf)
+        Ok(std::mem::take(&mut *buf))
     }
 
     #[cfg(feature = "save_kdbx4")]

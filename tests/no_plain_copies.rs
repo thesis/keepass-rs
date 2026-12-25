@@ -11,18 +11,23 @@ use std::{
     io::Read,
 };
 
+use aes::Aes256;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chacha20::{
-    cipher::{KeyIvInit, StreamCipher},
+    cipher::{
+        block_padding::Pkcs7, BlockCipherEncrypt, BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, StreamCipher,
+    },
     ChaCha20,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use keepass::{
     config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
     db::{fields, Value},
+    error::{CryptographyError, DatabaseOpenError},
     Database, DatabaseKey, TransformedKey,
 };
 use sha2::{Digest, Sha256, Sha512};
+use twofish::Twofish;
 
 mod common;
 
@@ -357,6 +362,79 @@ fn opening_a_kdbx3_file_leaves_no_copy_of_its_payload() {
     assert!(!contains(&freed, &block_hash));
     assert!(!contains(&freed, markup));
     assert!(!contains_gzipped(&freed, &xml[..64]));
+}
+
+/// The value of a field of a KDBX3 header, as the range of `file` that has it.
+fn kdbx3_field(file: &[u8], id: u8) -> std::ops::Range<usize> {
+    let mut at = 12;
+    loop {
+        let len = u16::from_le_bytes([file[at + 1], file[at + 2]]) as usize;
+        if file[at] == id {
+            return at + 3..at + 3 + len;
+        }
+        at += 3 + len;
+    }
+}
+
+/// The cipher checks the padding once it has decrypted everything, so with the right key an error
+/// comes after the whole payload was written out.
+#[test]
+fn a_kdbx3_file_with_a_damaged_end_leaves_no_copy_of_its_payload() {
+    const CIPHER: u8 = 2;
+    const MASTER_SEED: u8 = 4;
+    const TRANSFORM_SEED: u8 = 5;
+    const ROUNDS: u8 = 6;
+    const IV: u8 = 7;
+    const END: u8 = 0;
+
+    let name = "test_db_kdbx3_with_chacha20_protected_fields.kdbx";
+    let mut aes_file = std::fs::read(format!("tests/resources/{}", name)).unwrap();
+    let field = |id| &aes_file[kdbx3_field(&aes_file, id)];
+
+    let mut transformed = Sha256::digest(Sha256::digest(common::fixture_password(name)));
+    let kdf = Aes256::new_from_slice(field(TRANSFORM_SEED)).unwrap();
+    for _ in 0..u64::from_le_bytes(field(ROUNDS).try_into().unwrap()) {
+        for half in transformed.chunks_exact_mut(16) {
+            kdf.encrypt_block(half.try_into().unwrap());
+        }
+    }
+    let master_key = Sha256::digest([field(MASTER_SEED), &Sha256::digest(transformed)].concat());
+    let iv = field(IV).to_vec();
+    let body = kdbx3_field(&aes_file, END).end;
+    let payload = cbc::Decryptor::<Aes256>::new_from_slices(&master_key, &iv)
+        .unwrap()
+        .decrypt_padded_vec::<Pkcs7>(&aes_file[body..])
+        .unwrap();
+
+    let mut twofish_file = aes_file[..body].to_vec();
+    let cipher = kdbx3_field(&aes_file, CIPHER);
+    twofish_file[cipher].copy_from_slice(&0xad68f29f576f4bb9a36ad47af965346c_u128.to_be_bytes());
+    twofish_file.extend(
+        cbc::Encryptor::<Twofish>::new_from_slices(&master_key, &iv)
+            .unwrap()
+            .encrypt_padded_vec::<Pkcs7>(&payload),
+    );
+
+    for (outer, file) in [("AES", &mut aes_file), ("Twofish", &mut twofish_file)] {
+        let key = common::fixture_key(name);
+        Database::open(&mut &file[..], key.clone()).unwrap();
+
+        *file.last_mut().unwrap() ^= 1;
+        let mut result = None;
+        let freed = freed_by(|| result = Some(Database::open(&mut &file[..], key)));
+        assert!(
+            matches!(
+                result,
+                Some(Err(DatabaseOpenError::Cryptography(
+                    CryptographyError::InvalidPadding(_)
+                )))
+            ),
+            "{}",
+            outer
+        );
+        // The hash of the first block, which the payload has after 32 random bytes and an index.
+        assert!(!contains(&freed, &payload[36..68]), "{}", outer);
+    }
 }
 
 /// An attachment in `Meta/Binaries`, where a KDBX3 file has them.
