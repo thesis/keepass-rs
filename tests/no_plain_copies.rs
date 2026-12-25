@@ -7,6 +7,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     convert::TryInto,
+    hint::black_box,
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -191,13 +192,14 @@ fn assert_no_canary(freed: &[u8], what: &str) {
 #[test]
 fn recorder_sees_freed_and_grown_blocks() {
     assert!(contains(
-        &freed_by(|| drop(CANARY.to_string())),
+        &freed_by(|| drop(black_box(CANARY.to_string()))),
         CANARY.as_bytes()
     ));
 
-    let mut kept = CANARY.to_string();
+    let mut kept = black_box(CANARY.to_string());
     kept.shrink_to_fit();
     let freed = freed_by(|| kept.push('!'));
+    black_box(kept);
     assert!(contains(&freed, CANARY.as_bytes()));
 }
 
