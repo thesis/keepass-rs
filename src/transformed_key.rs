@@ -11,7 +11,7 @@
 use shrouded::{Expose, ShroudError, ShroudedArray};
 use zeroize::Zeroizing;
 
-use crate::config::KdfConfig;
+use crate::{config::KdfConfig, crypt::SecretKey};
 
 /// The 32-byte post-KDF transformed key, before it is combined with the
 /// per-save master seed. This is the expensive Argon2id / AES-KDF output.
@@ -28,6 +28,11 @@ impl TransformedKey {
     /// zeroized as it moves into secure memory.
     pub fn from_bytes(bytes: [u8; 32]) -> Result<Self, ShroudError> {
         Ok(Self(ShroudedArray::from_array(bytes)?))
+    }
+
+    /// Copies the key straight into secure memory.
+    pub(crate) fn from_derived(key: &SecretKey) -> Result<Self, ShroudError> {
+        Ok(Self(ShroudedArray::new_with(|bytes| bytes.copy_from_slice(key))?))
     }
 
     /// The raw 32 transformed-key bytes.

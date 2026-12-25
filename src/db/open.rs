@@ -95,7 +95,7 @@ impl Database {
         match DatabaseVersion::parse(data.as_ref())? {
             DatabaseVersion::KDB4(_) => {
                 let (db, transformed) = parse_kdbx4_capturing(data.as_ref(), &key)?;
-                Ok((db, Some(TransformedKey::from_bytes(*transformed)?)))
+                Ok((db, Some(TransformedKey::from_derived(&transformed)?)))
             }
             _ => Ok((Database::parse(data.as_ref(), key)?, None)),
         }

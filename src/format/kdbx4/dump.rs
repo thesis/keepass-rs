@@ -4,7 +4,7 @@ use byteorder::{LittleEndian, WriteBytesExt};
 use zeroize::Zeroizing;
 
 use crate::{
-    crypt,
+    crypt::{self, SecretKey},
     db::{Database, DatabaseSaveError, Value},
     format::{
         hmac_block_stream,
@@ -18,7 +18,7 @@ use crate::{
         variant_dictionary::VariantDictionary,
     },
     key::DatabaseKey,
-    wiping::WipingBuffer,
+    wiping::{wipe_stack_after, WipingBuffer},
 };
 
 use super::HEADER_PUBLIC_CUSTOM_DATA;
@@ -53,9 +53,9 @@ pub fn dump_kdbx4_capturing(
     db: &Database,
     db_key: &DatabaseKey,
     writer: &mut dyn Write,
-) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>), DatabaseSaveError> {
+) -> Result<(SecretKey, Vec<u8>), DatabaseSaveError> {
     let kdf_seed = db.config.kdf_config.random_seed()?;
-    let key = dump_kdbx4_inner(db, &kdf_seed, Kdbx4DumpKeySource::Derive(db_key), writer)?;
+    let key = wipe_stack_after(|| dump_kdbx4_inner(db, &kdf_seed, Kdbx4DumpKeySource::Derive(db_key), writer))?;
     Ok((key, kdf_seed))
 }
 
@@ -81,7 +81,8 @@ pub fn dump_kdbx4_with_transformed_key(
         });
     }
 
-    dump_kdbx4_inner(db, kdf_seed, Kdbx4DumpKeySource::Reuse(transformed_key), writer).map(|_key| ())
+    wipe_stack_after(|| dump_kdbx4_inner(db, kdf_seed, Kdbx4DumpKeySource::Reuse(transformed_key), writer))
+        .map(|_key| ())
 }
 
 /// Shared dump body: write the database under the given KDF seed, obtaining
@@ -92,7 +93,7 @@ fn dump_kdbx4_inner(
     kdf_seed: &[u8],
     key_source: Kdbx4DumpKeySource<'_>,
     writer: &mut dyn Write,
-) -> Result<Zeroizing<[u8; 32]>, DatabaseSaveError> {
+) -> Result<SecretKey, DatabaseSaveError> {
     if db.config.version != crate::CURRENT_TARGET_DATABASE_VERSION {
         return Err(DatabaseSaveError::UnsupportedVersion(db.config.version.clone()));
     }
@@ -131,7 +132,7 @@ fn dump_kdbx4_inner(
 
     // obtain the 32-byte transformed key — by running the KDF (the expensive
     // step) or from a previously-captured value.
-    let transformed_key: Zeroizing<[u8; 32]> = match key_source {
+    let transformed_key: SecretKey = match key_source {
         Kdbx4DumpKeySource::Derive(db_key) => {
             #[cfg(feature = "challenge_response")]
             let db_key = db_key.clone().perform_challenge(kdf_seed)?;
@@ -139,26 +140,26 @@ fn dump_kdbx4_inner(
             // derive master key from composite key, transform_seed, transform_rounds and master_seed
             let key_elements = db_key.get_key_elements()?;
             let key_elements: Vec<&[u8]> = key_elements.iter().map(|v| &v[..]).collect();
-            let composite_key = crypt::calculate_sha256(&key_elements);
-            let derived = db
-                .config
+            let composite_key = crypt::derive_sha256(&key_elements);
+            db.config
                 .kdf_config
                 .get_kdf_seeded(kdf_seed)
-                .transform_key(&composite_key)?;
-            let mut bytes = Zeroizing::new([0u8; 32]);
-            bytes.copy_from_slice(derived.as_ref());
-            bytes
+                .transform_key(&composite_key)?
         }
         // Reuse skips the challenge-response step too: the challenge input is
         // the KDF seed, and a reused key was captured under this same seed, so
         // it already embodies the response.
-        Kdbx4DumpKeySource::Reuse(tk) => Zeroizing::new(*tk),
+        Kdbx4DumpKeySource::Reuse(tk) => {
+            let mut key = SecretKey::default();
+            key.copy_from_slice(tk);
+            key
+        }
     };
 
-    let master_key = crypt::calculate_sha256(&[&master_seed, transformed_key.as_slice()]);
+    let master_key = crypt::derive_sha256(&[&master_seed, transformed_key.as_slice()]);
 
     // verify credentials
-    let hmac_key = crypt::calculate_sha512(&[
+    let hmac_key = crypt::derive_sha512(&[
         &master_seed,
         transformed_key.as_slice(),
         &hmac_block_stream::HMAC_KEY_END,

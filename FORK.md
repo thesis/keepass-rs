@@ -254,14 +254,35 @@ so the save compresses with the deflate encoder and writes the gzip
 header and trailer itself. The outer ciphers zero their state on drop,
 through the `zeroize` features of `aes`, `cbc` and `twofish`.
 
-What still leaves copies in freed memory or on the stack:
+## Derived keys
+
+Every key on the way from the password to the file opens the file, and so
+does the hash of the password. Each one is a `SecretKey`
+(`src/crypt/mod.rs`): a heap block that is zeroed before it is freed, so a
+move copies the pointer and not the key. The parts of a key file go through
+buffers that are zeroed too.
+
+The hash and HMAC crates still copy a key into their stack frames.
+`wipe_stack_after` in `src/wiping.rs` runs the part of an open or a save
+that handles keys, and then zeroes the stack below it. The depth is
+measured: under 8 KiB in a release build, and over 100 in a debug build,
+where Argon2 has large frames. A build with neither optimization nor debug
+assertions gets the release depth, which is too little for Argon2 there.
+
+`tests/no_plain_copies.rs` searches freed memory and the used stack for
+every one of these keys, after a KDBX4 save, an open and an open that
+fails.
+
+## What still leaves copies
+
+In freed memory:
 
 - The attachments and the other text that a file does not mark
   protected, once they are in the `Database`, and the XML that a save
   writes. The XML has protected values encrypted.
-- The master and HMAC keys that a save or a KDBX3 open derives, which are
-  arrays on the stack.
-- The KDB (KeePass 1) open, which wipes nothing.
+- Argon2's working memory, which `rust-argon2` does not zero. The last
+  blocks give the transformed key.
+- The fields of a KDB (KeePass 1) file as they are parsed.
 
 ## Timestamps: jiff, not chrono
 

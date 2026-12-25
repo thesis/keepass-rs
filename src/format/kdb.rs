@@ -1,19 +1,17 @@
 use crate::{
     config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
-    crypt::calculate_sha256,
+    crypt::{calculate_sha256, derive_sha256, SecretKey},
     db::{fields, Database, DatabaseFormatError, DatabaseOpenError, GroupId, Value},
     format::{get_slice, DatabaseVersion},
     key::{DatabaseKey, DatabaseKeyError},
+    wiping::wipe_stack_after,
 };
 
 use byteorder::{ByteOrder, LittleEndian};
-use hybrid_array::Array as GenericArray;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
-use std::{
-    collections::HashMap,
-    convert::{TryFrom, TryInto},
-};
+use std::{collections::HashMap, convert::TryFrom};
 
 #[derive(Debug)]
 struct KDBHeader {
@@ -396,6 +394,10 @@ pub(crate) fn get_kdf_config(data: &[u8]) -> Result<KdfConfig, DatabaseOpenError
 }
 
 pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, DatabaseOpenError> {
+    wipe_stack_after(|| parse_with_key(data, db_key))
+}
+
+fn parse_with_key(data: &[u8], db_key: &DatabaseKey) -> Result<Database, DatabaseOpenError> {
     let header = KDBHeader::try_from(data)?;
     let version = DatabaseVersion::KDB(header.subversion as u16);
 
@@ -406,13 +408,17 @@ pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, D
     let key_elements = db_key.get_key_elements()?;
     let key_elements: Vec<&[u8]> = key_elements.iter().map(|v| &v[..]).collect();
     let composite_key = if key_elements.len() == 1 {
-        #[allow(clippy::indexing_slicing, clippy::expect_used)] // key_elements is guaranteed to be 1 byte
-        let key_element: [u8; 32] = key_elements[0]
-            .try_into()
-            .expect("initializing from single element should always succeed");
-        GenericArray::from(key_element) // single pass of SHA256, already done before the call to parse()
+        // single pass of SHA256, already done before the call to parse()
+        #[allow(clippy::indexing_slicing)] // there is one element
+        let key_element = key_elements[0];
+        let mut key = SecretKey::default();
+        if key_element.len() != key.len() {
+            return Err(DatabaseKeyError::InvalidKeyFile.into());
+        }
+        key.copy_from_slice(key_element);
+        key
     } else {
-        calculate_sha256(&key_elements) // second pass of SHA256
+        derive_sha256(&key_elements) // second pass of SHA256
     };
 
     // KDF is always AES
@@ -424,7 +430,7 @@ pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, D
         .get_kdf_seeded(&header.transform_seed)
         .transform_key(&composite_key)?;
 
-    let master_key = calculate_sha256(&[&header.master_seed, &transformed_key]);
+    let master_key = derive_sha256(&[&header.master_seed, transformed_key.as_slice()]);
 
     let outer_cipher_config = if header.flags & 2 != 0 {
         OuterCipherConfig::AES256
@@ -438,10 +444,12 @@ pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, D
 
     // Decrypt payload
     #[allow(clippy::expect_used)] // master key is fixed-length, should never fail
-    let payload_padded = outer_cipher_config
-        .get_cipher(&master_key, header.encryption_iv.as_ref())
-        .expect("Database key correctly derived")
-        .decrypt(payload_encrypted)?;
+    let payload_padded = Zeroizing::new(
+        outer_cipher_config
+            .get_cipher(&master_key, header.encryption_iv.as_ref())
+            .expect("Database key correctly derived")
+            .decrypt(payload_encrypted)?,
+    );
 
     let padlen = payload_padded
         .last()
@@ -545,8 +553,11 @@ pub enum KdbOpenError {
 #[cfg(all(test, feature = "save_kdbx4"))]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod kdb_tests {
+    use std::convert::TryInto;
+
     use super::*;
     use crate::crypt::ciphers::{AES256Cipher, Cipher};
+    use hybrid_array::Array as GenericArray;
 
     /// A KDB file with no groups or entries whose payload decrypts to `plaintext` under `key`.
     fn kdb_file(plaintext: &[u8], key: &DatabaseKey) -> Vec<u8> {
@@ -560,7 +571,7 @@ mod kdb_tests {
             .get_kdf_seeded(&transform_seed)
             .transform_key(&GenericArray::from(composite_key))
             .unwrap();
-        let master_key = calculate_sha256(&[&master_seed, &transformed_key]);
+        let master_key = calculate_sha256(&[&master_seed, transformed_key.as_slice()]);
         let payload = AES256Cipher::new(&master_key, &iv)
             .unwrap()
             .encrypt(plaintext)
@@ -588,6 +599,21 @@ mod kdb_tests {
         assert!(matches!(
             parse_kdb(&file, &key),
             Err(DatabaseOpenError::UnexpectedEof)
+        ));
+    }
+
+    #[test]
+    fn a_key_file_with_a_short_key() {
+        let key_file = "<KeyFile><Key><Data>AAAA</Data></Key></KeyFile>";
+        let key = DatabaseKey::new().with_keyfile(&mut key_file.as_bytes()).unwrap();
+        let file = kdb_file(
+            &[0x05],
+            &DatabaseKey::new().with_password(&crate::test_credentials::new_password()),
+        );
+
+        assert!(matches!(
+            parse_kdb(&file, &key),
+            Err(DatabaseOpenError::Key(DatabaseKeyError::InvalidKeyFile))
         ));
     }
 }

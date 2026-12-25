@@ -182,6 +182,10 @@ impl Sealed {
         ChaCha20::new_from_slices(&self.master_key, &self.iv).unwrap()
     }
 
+    fn block_key(&self, index: u64) -> Vec<u8> {
+        Sha512::digest([&index.to_le_bytes()[..], &self.hmac_key].concat()).to_vec()
+    }
+
     /// The file with another payload.
     fn seal(&self, mut payload: Vec<u8>) -> Vec<u8> {
         self.outer_cipher().apply_keystream(&mut payload);
@@ -189,7 +193,7 @@ impl Sealed {
         for (index, block) in [(0u64, &payload[..]), (1, &[])] {
             let index = index.to_le_bytes();
             let len = (block.len() as u32).to_le_bytes();
-            let key = Sha512::digest([&index[..], &self.hmac_key].concat());
+            let key = self.block_key(u64::from_le_bytes(index));
             let mut hmac = <Hmac<Sha256> as KeyInit>::new_from_slice(&key).unwrap();
             hmac.update(&[&index[..], &len, block].concat());
             file.extend_from_slice(&hmac.finalize().into_bytes());
@@ -473,4 +477,147 @@ fn opening_leaves_no_copy_of_a_protected_xml_attachment() {
             assert!(!contains_gzipped(&freed, CANARY.as_bytes()), "{}", open);
         }
     }
+}
+
+/// What `work` leaves in the memory it frees, and on the stack of the thread that runs it.
+///
+/// Not on 32-bit targets: CI runs those under qemu, where `/proc/self/mem` is not the program's own
+/// memory.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn left_by<T: Send>(work: impl FnOnce() -> T + Send) -> (T, [(&'static str, Vec<u8>); 2]) {
+    use std::os::unix::fs::FileExt;
+
+    // Less than the thread's stack. A page it never used reads as zeros.
+    const DEPTH: usize = 512 * 1024;
+
+    // A new thread, so its stack holds nothing older.
+    std::thread::scope(|scope| {
+        let thread = scope.spawn(move || {
+            // Ready before the work: each call after it writes over the stack it left.
+            let memory = std::fs::File::open("/proc/self/mem").unwrap();
+            let mut stack = vec![0; DEPTH];
+            let mut result = None;
+            let below = black_box(&raw const result) as usize - DEPTH;
+
+            let freed = freed_by(|| result = Some(work()));
+            memory.read_exact_at(&mut stack, below as u64).unwrap();
+            (result.unwrap(), [("freed memory", freed), ("the stack", stack)])
+        });
+        thread.join().unwrap()
+    })
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn left_by_sees_the_used_stack() {
+    #[inline(never)]
+    fn leave_on_the_stack(value: &[u8; 32]) {
+        // The value is at the far end, out of reach of the calls that follow.
+        let mut frame = [0; 1024];
+        frame[..32].copy_from_slice(value);
+        black_box(&frame);
+    }
+
+    let value: [u8; 32] = Sha256::digest(common::new_password()).into();
+    let ((), [_, (_, stack)]) = left_by(|| leave_on_the_stack(&value));
+    assert!(contains(&stack, &value));
+}
+
+/// Any of these opens the file. The hash of the password is as good as the password.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn no_copy_of_a_derived_key_is_left() {
+    let mut failures = Vec::new();
+    for kdf in [
+        KdfConfig::Aes { rounds: 10 },
+        KdfConfig::Argon2id {
+            iterations: 1,
+            memory: 64 * 1024,
+            parallelism: 1,
+            version: argon2::Version::Version13,
+        },
+    ] {
+        let mut db = database(InnerCipherConfig::ChaCha20, CompressionConfig::GZip);
+        db.config.kdf_config = kdf.clone();
+        let password = common::new_password();
+        let key = DatabaseKey::new().with_password(&password);
+
+        let ((file, transformed), saved) = left_by(|| save(&db, &key));
+        let (_, opened) = left_by(|| drop(Database::open(&mut &file[..], key.clone()).unwrap()));
+        // Fails once every key is derived, and before the XML parse uses the same stack.
+        let mut damaged = file.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        let (_, refused) = left_by(|| Database::open(&mut &damaged[..], key.clone()).unwrap_err());
+
+        let (sealed, _) = Sealed::parse(&file, &transformed);
+        let element = Sha256::digest(&password);
+        let keys = [
+            ("password hash", element.to_vec()),
+            ("composite key", Sha256::digest(element).to_vec()),
+            ("transformed key", transformed.as_bytes().to_vec()),
+            ("master key", sealed.master_key.clone()),
+            ("HMAC key", sealed.hmac_key.clone()),
+            ("header HMAC key", sealed.block_key(u64::MAX)),
+            ("block HMAC key", sealed.block_key(0)),
+        ];
+        for (work, places) in [("save", &saved), ("open", &opened), ("failed open", &refused)] {
+            for (place, memory) in places {
+                for (name, key) in &keys {
+                    // Half of a key is enough to notice. HMAC pads its key with these two bytes.
+                    let is_left = [0, 0x36, 0x5c].iter().any(|pad| {
+                        let padded: Vec<u8> = key.iter().map(|byte| byte ^ pad).collect();
+                        padded.chunks(16).any(|part| contains(memory, part))
+                    });
+                    if is_left {
+                        failures.push(format!("{work}, {kdf:?}: {name} in {place}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{:#?}", failures);
+}
+
+#[test]
+fn no_copy_of_a_key_file_is_left_on_the_heap() {
+    let secret = common::new_password();
+    let secret = Sha256::digest(secret);
+    let base64 = STANDARD.encode(secret);
+    let hex = hex::encode_upper(secret);
+    let spaced = format!("\n  {} {}\n  ", &hex[..32], &hex[32..]);
+    let xml = |version: &str, data: &str| {
+        format!("<KeyFile><Meta><Version>{version}</Version></Meta><Key><Data>{data}</Data></Key></KeyFile>")
+    };
+
+    let db = database(InnerCipherConfig::ChaCha20, CompressionConfig::None);
+    for (name, key_file) in [
+        ("binary", secret.to_vec()),
+        ("hex", hex.clone().into_bytes()),
+        ("XML 1.0", xml("1.0", &base64).into_bytes()),
+        ("XML 2.0", xml("2.0", &spaced).into_bytes()),
+        (
+            "XML with another text",
+            xml("1.0", &format!("{base64}!")).into_bytes(),
+        ),
+    ] {
+        let freed = freed_by(|| {
+            let key = DatabaseKey::new().with_keyfile(&mut &key_file[..]).unwrap();
+            db.save(&mut std::io::sink(), key).unwrap();
+        });
+        for form in [&secret[..], base64.as_bytes(), hex.as_bytes(), spaced.as_bytes()] {
+            assert!(!contains(&freed, &form[..form.len() / 2]), "{}", name);
+        }
+    }
+}
+
+#[cfg(feature = "challenge_response")]
+#[test]
+fn no_copy_of_a_challenge_secret_is_left_on_the_heap() {
+    let secret = &Sha256::digest(common::new_password())[..20];
+    let key = DatabaseKey::new()
+        .with_password(&common::new_password())
+        .with_challenge_response_key(keepass::ChallengeResponseKey::LocalChallenge(hex::encode(secret)));
+    let db = database(InnerCipherConfig::ChaCha20, CompressionConfig::None);
+    let freed = freed_by(|| db.save(&mut std::io::sink(), key).unwrap());
+    assert!(!contains(&freed, &secret[..8]));
 }
