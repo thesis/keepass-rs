@@ -18,6 +18,7 @@ use crate::{
         variant_dictionary::VariantDictionary,
     },
     key::DatabaseKey,
+    wiping::WipingBuffer,
 };
 
 use super::HEADER_PUBLIC_CUSTOM_DATA;
@@ -180,20 +181,23 @@ fn dump_kdbx4_inner(
     let (xml, attachments) = crate::format::xml_db::to_xml(db, &mut *inner_cipher)?;
 
     // dump inner header into buffer
-    let mut payload = Vec::new();
+    let attachments_len: usize = attachments.iter().map(|a| a.len() + 6).sum();
+    let mut payload = WipingBuffer::with_capacity(xml.len() + attachments_len + 128);
     KDBX4InnerHeader {
         inner_random_stream: db.config.inner_cipher_config.clone(),
         inner_random_stream_key,
     }
     .dump(&attachments, &mut payload)?;
 
-    payload.extend(xml);
+    payload.write_all(&xml)?;
 
-    let payload_compressed = db
-        .config
-        .compression_config
-        .get_compression()
-        .compress(&payload)?;
+    let payload_compressed = Zeroizing::new(
+        db.config
+            .compression_config
+            .get_compression()
+            .compress(&payload)?,
+    );
+    drop(payload);
 
     let payload_encrypted = db
         .config

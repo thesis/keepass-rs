@@ -45,14 +45,14 @@ impl Database {
 
         let database_version = DatabaseVersion::parse(data.as_ref())?;
 
-        let data = match database_version {
+        let mut xml = match database_version {
             DatabaseVersion::KDB(_) => return Err(DatabaseOpenError::UnsupportedVersion),
             DatabaseVersion::KDB2(_) => return Err(DatabaseOpenError::UnsupportedVersion),
             DatabaseVersion::KDB3(_) => decrypt_kdbx3(data.as_ref(), &key)?.2,
             DatabaseVersion::KDB4(_) => decrypt_kdbx4(data.as_ref(), &key)?.3,
         };
 
-        Ok(data)
+        Ok(std::mem::take(&mut *xml))
     }
 
     /// Get the version of a database without decrypting it

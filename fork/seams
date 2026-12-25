@@ -21,11 +21,11 @@
 
 fork-only  src/transformed_key.rs         TransformedKey and CapturedKdf, held in shrouded memory
 fork-only  tests/transformed_key.rs       open and save with a captured key
-32         Cargo.toml                     shrouded dependency; zeroize features of the inner ciphers and hashes; also jiff for chrono, rand as a dev-dependency
+38         Cargo.toml                     shrouded dependency; zeroize features of the ciphers and hashes; also jiff for chrono, rand as a dev-dependency
 17         src/config.rs                  a KDF seed drawn apart from the KDF, so a save can reuse one
 131        src/db/open.rs                 open_capturing_key, open_with_transformed_key, its cancellable form, get_kdf_config
 88         src/db/save.rs                 save_capturing_key and the save that reuses a captured seed
-125        src/format/kdbx4/dump.rs       the key comes from the KDF or from a captured value
+147        src/format/kdbx4/dump.rs       the key comes from the KDF or from a captured value; wipe the payload
 24         src/format/kdbx4/mod.rs        Kdbx4KeySource and the new entry points; test passwords read from a file
 413        src/format/kdbx4/parse.rs      key source, decrypt in cancellable megabyte steps, header length checks, wipe the inner stream key
 11         src/lib.rs                     the fork's modules and the two exported key types
@@ -34,15 +34,16 @@ fork-only  tests/transformed_key.rs       open and save with a captured key
 
 fork-only  src/cancel.rs                  the cancel check, the reader the XML parse uses, the chunked wipe
 fork-only  tests/cancel_open.rs           stops an open at every step
-72         src/compression.rs             gunzip a megabyte at a time into a zeroizing buffer
-131        src/crypt/ciphers.rs           decrypt in place a megabyte at a time; wipe the inner stream key's hashes
+94         src/compression.rs             gunzip a megabyte at a time into a zeroizing buffer; gzip and gunzip through src/wiping.rs
+150        src/crypt/ciphers.rs           decrypt in place a megabyte at a time; wipe the keys and their hashes
 66         src/format/hmac_block_stream.rs  HMAC a block in pieces; refuse a short block header
 98         src/format/xml_db/mod.rs       parse through the cancellable reader; history versions with other UUIDs; deferred values
 
 ## Protected values
 
 fork-only  src/format/xml_db/deferred.rs  holds the decrypted values while serde reads the document
-fork-only  tests/no_plain_copies.rs       looks for protected values in the memory an open frees
+fork-only  src/wiping.rs                  buffers and gzip streams that leave no copy of a payload
+fork-only  tests/no_plain_copies.rs       looks for secrets in the memory an open or a save frees
 38         src/format/xml_db/protected.rs  put a token in place of each value; also the cancel check
 26         src/format/xml_db/entry.rs     a protected field takes its value; also history versions by their entry's ID
 11         src/format/xml_db/group.rs     pass the values on to the entries
@@ -51,7 +52,7 @@ fork-only  tests/no_plain_copies.rs       looks for protected values in the memo
 
 fork-only  tests/malformed_headers.rs     truncated and mutated headers give errors
 80         src/format/kdb.rs              refuse short numbers and excess padding; KDF parameters without a key
-39         src/format/kdbx3.rs            refuse short header fields; KDF parameters without a key
+60         src/format/kdbx3.rs            refuse short header fields; KDF parameters without a key; wipe the payload
 13         src/format/mod.rs              get_slice, a bounds-checked slice that cannot overflow
 30         src/format/variant_dictionary.rs  refuse short values
 

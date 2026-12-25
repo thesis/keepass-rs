@@ -13,6 +13,7 @@ mod key;
 #[cfg(test)]
 mod test_credentials;
 mod transformed_key;
+mod wiping;
 
 pub use self::db::Database;
 pub use self::transformed_key::{CapturedKdf, TransformedKey};
