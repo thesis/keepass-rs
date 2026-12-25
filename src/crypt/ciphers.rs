@@ -1,5 +1,3 @@
-use std::convert::TryInto;
-
 use aes::Aes256;
 #[cfg(feature = "save_kdbx4")]
 use cipher::BlockModeEncrypt;
@@ -13,6 +11,7 @@ use salsa20::{
     cipher::{KeyIvInit, StreamCipher},
     Salsa20,
 };
+use zeroize::Zeroize;
 
 use crate::cancel::{Cancel, Cancelled, CHUNK};
 use crate::config::OuterCipherConfig;
@@ -137,12 +136,12 @@ pub(crate) struct Salsa20Cipher {
 
 impl Salsa20Cipher {
     pub(crate) fn new(key: &[u8]) -> Result<Self, CryptographyError> {
-        let key = calculate_sha256(&[key]);
+        let mut key = calculate_sha256(&[key]);
         let iv = GenericArray::from([0xE8, 0x30, 0x09, 0x4B, 0x97, 0x20, 0x5D, 0x2A]);
 
-        Ok(Salsa20Cipher {
-            cipher: Salsa20::new(&key, &iv),
-        })
+        let cipher = Salsa20::new(&key, &iv);
+        key.as_mut_slice().zeroize();
+        Ok(Salsa20Cipher { cipher })
     }
 }
 
@@ -179,18 +178,11 @@ impl ChaCha20Cipher {
     /// Create as an inner cipher by splitting up a SHA512 hash
     #[allow(clippy::indexing_slicing)] // Slicing is safe because SHA512 output is always 64 bytes
     pub(crate) fn new(key: &[u8]) -> Result<Self, CryptographyError> {
-        let iv = crate::crypt::calculate_sha512(&[key]);
+        let mut hash = crate::crypt::calculate_sha512(&[key]);
+        let cipher = chacha20::ChaCha20::new_from_slices(&hash[0..32], &hash[32..44]);
+        hash.as_mut_slice().zeroize();
 
-        let key = iv[0..32]
-            .try_into()
-            .map_err(|_| CryptographyError::InvalidLength(cipher::InvalidLength))?;
-        let nonce = iv[32..44]
-            .try_into()
-            .map_err(|_| CryptographyError::InvalidLength(cipher::InvalidLength))?;
-
-        Ok(ChaCha20Cipher {
-            cipher: chacha20::ChaCha20::new(&key, &nonce),
-        })
+        Ok(ChaCha20Cipher { cipher: cipher? })
     }
 
     /// Create as an outer cipher by separately-specified key and iv
@@ -319,4 +311,19 @@ fn cbc_decrypt_in_place<D: BlockModeDecrypt<BlockSize = U16>>(
         .map_err(CryptographyError::from)?
         .len();
     Ok(len)
+}
+
+#[cfg(test)]
+mod tests {
+    /// The crates zero this state on drop only with their `zeroize` features, which Cargo.toml turns
+    /// on. Without one of them, this does not compile.
+    #[test]
+    fn inner_cipher_state_is_zeroed_on_drop() {
+        fn zeroed_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        zeroed_on_drop::<salsa20::Salsa20>();
+        zeroed_on_drop::<chacha20::ChaCha20>();
+        // These hash the inner stream key into the cipher's key.
+        zeroed_on_drop::<sha2::Sha256>();
+        zeroed_on_drop::<sha2::Sha512>();
+    }
 }

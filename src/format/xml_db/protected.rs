@@ -7,11 +7,11 @@ use zeroize::Zeroizing;
 use crate::{
     cancel::{Cancel, CHUNK},
     crypt::ciphers::Cipher,
-    format::xml_db::{entry::UnprotectError, ParseXmlError},
+    format::xml_db::{deferred::ProtectedValues, entry::UnprotectError, ParseXmlError},
 };
 
-/// Decrypt the content of every element marked `Protected="True"`, leaving the base64-encoded
-/// plaintext in its place. Everything else is copied as it is.
+/// Decrypt the content of every element marked `Protected="True"`. Returns a copy of the document
+/// with a token in place of each value, and the values the tokens stand for.
 ///
 /// All protected values are encrypted with one key stream, in the order they have in the document.
 /// Deserializing loses that order: an entry's fields are collected into one list, whether they come
@@ -22,14 +22,11 @@ pub(crate) fn unprotect_xml(
     xml: &[u8],
     inner_decryptor: &mut dyn Cipher,
     cancel: &Cancel<'_>,
-) -> Result<Zeroizing<Vec<u8>>, ParseXmlError> {
+) -> Result<(Zeroizing<Vec<u8>>, ProtectedValues), ParseXmlError> {
     // The reader skips a byte order mark without counting it in its positions.
     let xml = xml.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(xml);
 
-    // A stream cipher keeps the length, so this never grows and leaves no copies of the plaintext
-    // behind.
-    let mut unprotected = Zeroizing::new(Vec::with_capacity(xml.len()));
-    let mut copied = 0;
+    let mut values = ProtectedValues::new().map_err(UnprotectError::from)?;
 
     let mut reader = Reader::from_reader(xml);
     let mut next_check = 0u64;
@@ -46,27 +43,27 @@ pub(crate) fn unprotect_xml(
                 let (start, end) = (content.start as usize, content.end as usize);
 
                 #[allow(clippy::indexing_slicing)] // the reader's positions are within the document
-                let (before, value) = (&xml[copied..start], &xml[start..end]);
+                let value = &xml[start..end];
 
                 let value = base64_engine::STANDARD
                     .decode(value.trim_ascii())
                     .map_err(UnprotectError::from)?;
                 let value = Zeroizing::new(inner_decryptor.decrypt(&value).map_err(UnprotectError::from)?);
-                let value = Zeroizing::new(base64_engine::STANDARD.encode(&*value));
 
-                unprotected.extend_from_slice(before);
-                unprotected.extend_from_slice(value.as_bytes());
-                copied = end;
+                values.defer(&element, start..end, value);
             }
+            Event::Start(element) => values.enter(&element),
+            Event::End(_) => values.leave(),
             Event::Eof => break,
             _ => {}
         }
     }
 
-    #[allow(clippy::indexing_slicing)] // the reader's positions are within the document
-    unprotected.extend_from_slice(&xml[copied..]);
+    let document = values
+        .document(xml, cancel)
+        .map_err(|_| ParseXmlError::Cancelled)?;
 
-    Ok(unprotected)
+    Ok((document, values))
 }
 
 /// Whether an element has the attribute `Protected="True"`, read as `cs_bool` does.
