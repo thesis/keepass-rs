@@ -318,6 +318,28 @@ fn no_copy_of_the_payload_is_left() {
     }
 }
 
+/// The key that the outer cipher takes opens the whole payload.
+#[test]
+fn no_copy_of_the_master_key_is_left_on_the_heap() {
+    for outer in [
+        OuterCipherConfig::AES256,
+        OuterCipherConfig::Twofish,
+        OuterCipherConfig::ChaCha20,
+    ] {
+        let mut db = database(InnerCipherConfig::ChaCha20, CompressionConfig::GZip);
+        db.config.outer_cipher_config = outer.clone();
+        let key = new_key();
+        let mut file = Vec::new();
+        let freed = freed_by(|| db.save(&mut file, key.clone()).unwrap());
+        let transformed = transformed_key(&file, &key);
+        let (sealed, _) = Sealed::parse(&file, &transformed);
+        assert!(!contains(&freed, &sealed.master_key), "save, {:?}", outer);
+        for (open, freed) in freed_by_opens(&file, &key, &transformed) {
+            assert!(!contains(&freed, &sealed.master_key), "{}, {:?}", open, outer);
+        }
+    }
+}
+
 /// The file has its XML compressed, in blocks that each come with a hash. The first block is the
 /// ten bytes of a gzip header, and only the payload has its hash.
 #[test]

@@ -233,7 +233,7 @@ resolves.
 
 `tests/no_plain_copies.rs` opens a database under an allocator that
 records every block as it is freed, and looks there for the protected
-values, the document, the payload and its key. It does the same for a
+values, the document, the payload and its keys. It does the same for a
 save.
 
 The inner stream key opens every protected value. It sits in a KDBX4
@@ -249,14 +249,15 @@ KDBX3 as for KDBX4. A buffer zeroes its old allocation when it grows. A
 gzip stream is reset before it is dropped, since miniz_oxide zeroes its
 window and its tables on a reset and not on a drop. `flate2`'s gzip
 encoders have no reset, so the save compresses with the deflate encoder
-and writes the gzip header and trailer itself.
+and writes the gzip header and trailer itself. The outer ciphers zero
+their state on drop, through the `zeroize` features of `aes`, `cbc` and
+`twofish`.
 
 What still leaves copies in freed memory or on the stack:
 
 - The attachments and the other text that a file does not mark
   protected, once they are in the `Database`, and the XML that a save
   writes. The XML has protected values encrypted.
-- The outer ciphers' state and their copy of the master key.
 - The master and HMAC keys that a save or a KDBX3 open derives, which are
   arrays on the stack.
 - The KDB (KeePass 1) open, which wipes nothing.

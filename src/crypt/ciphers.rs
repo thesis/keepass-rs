@@ -11,7 +11,7 @@ use salsa20::{
     cipher::{KeyIvInit, StreamCipher},
     Salsa20,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::cancel::{Cancel, Cancelled, CHUNK};
 use crate::config::OuterCipherConfig;
@@ -39,14 +39,14 @@ pub(crate) trait Cipher {
 type Aes256CbcEncryptor = cbc::Encryptor<Aes256>;
 type Aes256CbcDecryptor = cbc::Decryptor<Aes256>;
 pub(crate) struct AES256Cipher {
-    key: Vec<u8>,
+    key: Zeroizing<Vec<u8>>,
     iv: Vec<u8>,
 }
 
 impl AES256Cipher {
     pub(crate) fn new(key: &[u8], iv: &[u8]) -> Result<Self, CryptographyError> {
         Ok(AES256Cipher {
-            key: Vec::from(key),
+            key: Vec::from(key).into(),
             iv: Vec::from(iv),
         })
     }
@@ -88,14 +88,14 @@ impl Cipher for AES256Cipher {
 type TwofishCbcEncryptor = cbc::Encryptor<twofish::Twofish>;
 type TwofishCbcDecryptor = cbc::Decryptor<twofish::Twofish>;
 pub(crate) struct TwofishCipher {
-    key: Vec<u8>,
+    key: Zeroizing<Vec<u8>>,
     iv: Vec<u8>,
 }
 
 impl TwofishCipher {
     pub(crate) fn new(key: &[u8], iv: &[u8]) -> Result<Self, CryptographyError> {
         Ok(TwofishCipher {
-            key: Vec::from(key),
+            key: Vec::from(key).into(),
             iv: Vec::from(iv),
         })
     }
@@ -325,5 +325,14 @@ mod tests {
         // These hash the inner stream key into the cipher's key.
         zeroed_on_drop::<sha2::Sha256>();
         zeroed_on_drop::<sha2::Sha512>();
+    }
+
+    #[test]
+    fn outer_cipher_state_is_zeroed_on_drop() {
+        fn zeroed_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        zeroed_on_drop::<super::Aes256CbcDecryptor>();
+        zeroed_on_drop::<super::TwofishCbcDecryptor>();
+        #[cfg(feature = "save_kdbx4")]
+        zeroed_on_drop::<(super::Aes256CbcEncryptor, super::TwofishCbcEncryptor)>();
     }
 }
