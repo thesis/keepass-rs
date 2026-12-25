@@ -480,37 +480,51 @@ fn opening_leaves_no_copy_of_a_protected_xml_attachment() {
 }
 
 /// What `work` leaves in the memory it frees, and on the stack of the thread that runs it.
-#[cfg(target_os = "linux")]
+///
+/// Not on 32-bit targets: CI runs those under qemu, where `/proc/self/mem` is not the program's own
+/// memory.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn left_by<T: Send>(work: impl FnOnce() -> T + Send) -> (T, [(&'static str, Vec<u8>); 2]) {
     use std::os::unix::fs::FileExt;
 
-    #[inline(never)]
-    fn stack_below_here() -> Vec<u8> {
-        const DEPTH: usize = 512 * 1024;
-        let here = 0u8;
-        let mut stack = vec![0; DEPTH];
-        // The thread's stack is larger than this, and a page it never used reads as zeros.
-        std::fs::File::open("/proc/self/mem")
-            .unwrap()
-            .read_exact_at(&mut stack, (black_box(&raw const here) as usize - DEPTH) as u64)
-            .unwrap();
-        stack
-    }
+    // Less than the thread's stack. A page it never used reads as zeros.
+    const DEPTH: usize = 512 * 1024;
 
     // A new thread, so its stack holds nothing older.
     std::thread::scope(|scope| {
         let thread = scope.spawn(move || {
+            // Ready before the work: each call after it writes over the stack it left.
+            let memory = std::fs::File::open("/proc/self/mem").unwrap();
+            let mut stack = vec![0; DEPTH];
             let mut result = None;
+            let below = black_box(&raw const result) as usize - DEPTH;
+
             let freed = freed_by(|| result = Some(work()));
-            let stack = stack_below_here();
+            memory.read_exact_at(&mut stack, below as u64).unwrap();
             (result.unwrap(), [("freed memory", freed), ("the stack", stack)])
         });
         thread.join().unwrap()
     })
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn left_by_sees_the_used_stack() {
+    #[inline(never)]
+    fn leave_on_the_stack(value: &[u8; 32]) {
+        // The value is at the far end, out of reach of the calls that follow.
+        let mut frame = [0; 1024];
+        frame[..32].copy_from_slice(value);
+        black_box(&frame);
+    }
+
+    let value: [u8; 32] = Sha256::digest(common::new_password()).into();
+    let ((), [_, (_, stack)]) = left_by(|| leave_on_the_stack(&value));
+    assert!(contains(&stack, &value));
+}
+
 /// Any of these opens the file. The hash of the password is as good as the password.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[test]
 fn no_copy_of_a_derived_key_is_left() {
     let mut failures = Vec::new();
@@ -594,4 +608,16 @@ fn no_copy_of_a_key_file_is_left_on_the_heap() {
             assert!(!contains(&freed, &form[..form.len() / 2]), "{}", name);
         }
     }
+}
+
+#[cfg(feature = "challenge_response")]
+#[test]
+fn no_copy_of_a_challenge_secret_is_left_on_the_heap() {
+    let secret = &Sha256::digest(common::new_password())[..20];
+    let key = DatabaseKey::new()
+        .with_password(&common::new_password())
+        .with_challenge_response_key(keepass::ChallengeResponseKey::LocalChallenge(hex::encode(secret)));
+    let db = database(InnerCipherConfig::ChaCha20, CompressionConfig::None);
+    let freed = freed_by(|| db.save(&mut std::io::sink(), key).unwrap());
+    assert!(!contains(&freed, &secret[..8]));
 }

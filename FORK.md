@@ -265,8 +265,9 @@ buffers that are zeroed too.
 The hash and HMAC crates still copy a key into their stack frames.
 `wipe_stack_after` in `src/wiping.rs` runs the part of an open or a save
 that handles keys, and then zeroes the stack below it. The depth is
-measured: about 6 KiB in a release build, and 100 in a debug build, where
-Argon2 has large frames.
+measured: under 8 KiB in a release build, and over 100 in a debug build,
+where Argon2 has large frames. A build with neither optimization nor debug
+assertions gets the release depth, which is too little for Argon2 there.
 
 `tests/no_plain_copies.rs` searches freed memory and the used stack for
 every one of these keys, after a KDBX4 save, an open and an open that

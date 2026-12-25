@@ -20,7 +20,8 @@ use zeroize::{Zeroize, Zeroizing};
 /// when it spills registers. This does not reach the caller's frame, so `work` should return a key
 /// in a box.
 pub(crate) fn wipe_stack_after<T>(work: impl FnOnce() -> T) -> T {
-    // The copies lie up to 6 KiB deep in a release build. In a debug build Argon2 takes 100.
+    // The copies lie up to 8 KiB deep in a release build. Without optimization Argon2 takes over
+    // 100, so a build with neither optimization nor debug assertions keeps some.
     const DEPTH: usize = if cfg!(debug_assertions) {
         128 << 10
     } else {

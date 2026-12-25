@@ -31,7 +31,8 @@ impl ChallengeResponseKey {
     pub(crate) fn perform_challenge(&self, challenge: &[u8]) -> Result<KeyElement, ChallengeResponseKeyError> {
         match self {
             ChallengeResponseKey::LocalChallenge(secret) => {
-                let secret_bytes = Zeroizing::new(hex::decode(secret)?);
+                let mut secret_bytes = Zeroizing::new(vec![0; secret.len() / 2]);
+                hex::decode_to_slice(secret, &mut secret_bytes)?;
                 let response = crate::crypt::calculate_hmac_sha1(&[challenge], &secret_bytes)?.to_vec();
                 Ok(response)
             }
