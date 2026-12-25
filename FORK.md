@@ -218,7 +218,10 @@ one plain buffer and then into the strings of quick-xml and serde.
 
 Here the pass writes a token in place of each value, and keeps the values
 in a list that is zeroed on drop (`src/format/xml_db/deferred.rs`, new).
-serde reads only tokens. An entry's string and an attachment in
+serde reads only tokens. A token can be longer than its value, so the
+copy of the document is sized before it is made, and it is zeroed on
+drop: the notes and other ordinary text do not stay in freed memory
+through it. An entry's string and an attachment in
 `Meta/Binaries` then take their value from the list, and it moves into
 `Value::Protected` without a copy. Each document's tokens hold a random
 number, so text in a file cannot name a value.
@@ -228,19 +231,26 @@ Any other element marked `Protected` has no protected type in the
 string. The document holds an XML entity for it, which the deserializer
 resolves.
 
-`tests/no_plain_copies.rs` opens a database under an allocator that looks
-for the protected values in every block as it is freed.
+`tests/no_plain_copies.rs` opens a database under an allocator that
+records every block as it is freed, and looks there for the protected
+values, the document and the inner stream key.
 
 The inner stream key opens every protected value. It sits in a KDBX4
 file's decrypted payload, next to the XML that holds them. The parser
 copies it into a buffer that is zeroed on drop and zeroes it in the
 payload at once. The hashes and ciphers that take the key zero their
 state on drop, which needs the `zeroize` features `Cargo.toml` turns on.
-For a compressed file, gunzip's own window can still hold the key when
-it is freed. The buffers that build a payload on save hold it too.
 
-KDBX3 files share the XML code. One copy remains there: the buffers that
-decompress a protected attachment.
+What still leaves copies in freed memory:
+
+- gunzip's window, 32 KiB, for a compressed file. It can hold the inner
+  stream key, and an attachment that a KDBX4 file marks protected, since
+  the payload has attachments in the clear.
+- The buffers that build a payload on save. They hold the same.
+- The KDBX3 open. It shares the XML code, but its decrypted payload is in
+  plain vectors. The file's header carries the inner stream key beside
+  it, not encrypted, so that payload is as good as the values in it.
+  The buffers that decompress an attachment are plain too.
 
 ## Timestamps: jiff, not chrono
 

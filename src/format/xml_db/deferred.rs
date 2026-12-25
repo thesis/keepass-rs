@@ -4,7 +4,7 @@
 //! buffers and strings that nobody wipes. So they get a document with a token in place of each
 //! protected value, and the values wait here until the database takes them.
 
-use std::{convert::Infallible, io::BufRead, mem};
+use std::{convert::Infallible, io::BufRead, mem, ops::Range};
 
 use base64::{engine::general_purpose as base64_engine, Engine as _};
 use quick_xml::{
@@ -13,6 +13,8 @@ use quick_xml::{
 };
 use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
+
+use crate::cancel::{Cancel, Cancelled, CHUNK};
 
 /// The elements that tell where a protected value goes, by local name, as serde matches them.
 #[derive(Clone, Copy)]
@@ -44,6 +46,8 @@ pub(crate) struct ProtectedValues {
     token_prefix: String,
     /// The elements around the place in the document that the decryption has reached.
     open_elements: Vec<Element>,
+    /// What to write in place of each protected value, by where the value is, in document order.
+    replacements: Vec<(Range<usize>, String)>,
     values: Vec<Option<Zeroizing<Vec<u8>>>>,
     plain: PlainTexts,
 }
@@ -63,6 +67,7 @@ impl ProtectedValues {
             },
             token_prefix,
             open_elements: Vec::new(),
+            replacements: Vec::new(),
             values: Vec::new(),
         })
     }
@@ -77,27 +82,56 @@ impl ProtectedValues {
         self.open_elements.pop();
     }
 
-    /// Keep the value of a protected element, and return the text to put in the document in its
-    /// place.
+    /// Keep the value of a protected element, whose content is at `content` in the document. Call
+    /// this in document order.
     ///
     /// An entry's string and an attachment in `Meta/Binaries` get a token to [`take`](Self::take)
     /// the value with. No program is known to protect any other element, and the database has no
     /// protected type for one, so the others read as the Base64 text of the value.
-    pub(crate) fn defer(&mut self, element: &BytesStart<'_>, value: Zeroizing<Vec<u8>>) -> String {
-        if value.is_empty() {
-            return String::new();
-        }
-        match (self.open_elements.last(), element.into()) {
-            (Some(Element::String), Element::Value) | (Some(Element::Binaries), Element::Binary) => {
-                self.values.push(Some(value));
-                format!("{}{}", self.token_prefix, self.values.len() - 1)
+    pub(crate) fn defer(&mut self, element: &BytesStart<'_>, content: Range<usize>, value: Zeroizing<Vec<u8>>) {
+        let replacement = if value.is_empty() {
+            String::new()
+        } else {
+            match (self.open_elements.last(), element.into()) {
+                (Some(Element::String), Element::Value) | (Some(Element::Binaries), Element::Binary) => {
+                    self.values.push(Some(value));
+                    format!("{}{}", self.token_prefix, self.values.len() - 1)
+                }
+                _ => {
+                    let text = Zeroizing::new(base64_engine::STANDARD.encode(&*value));
+                    self.plain.texts.push(text);
+                    format!("&{}{};", self.token_prefix, self.plain.texts.len() - 1)
+                }
             }
-            _ => {
-                let text = Zeroizing::new(base64_engine::STANDARD.encode(&*value));
-                self.plain.texts.push(text);
-                format!("&{}{};", self.token_prefix, self.plain.texts.len() - 1)
+        };
+        self.replacements.push((content, replacement));
+    }
+
+    /// Copy the document, with the tokens in place of the values. `cancel` is consulted before each
+    /// [`CHUNK`] of it.
+    ///
+    /// A token can be longer than the value it replaces, so the copy is sized before it is made: a
+    /// buffer that grew would leave parts of the document in freed memory.
+    pub(crate) fn document(&self, xml: &[u8], cancel: &Cancel<'_>) -> Result<Zeroizing<Vec<u8>>, Cancelled> {
+        let replaced: usize = self.replacements.iter().map(|(at, _)| at.len()).sum();
+        let added: usize = self.replacements.iter().map(|(_, text)| text.len()).sum();
+        let mut document = Zeroizing::new(Vec::with_capacity(xml.len() - replaced + added));
+
+        let end = (xml.len()..xml.len(), String::new());
+        let mut copied = 0;
+        let mut next_check = 0;
+        for (at, text) in self.replacements.iter().chain([&end]) {
+            #[allow(clippy::indexing_slicing)] // the ranges are in order and within the document
+            for piece in xml[copied..at.start].chunks(CHUNK).chain([text.as_bytes()]) {
+                if document.len() >= next_check {
+                    cancel.checkpoint()?;
+                    next_check = document.len().saturating_add(CHUNK);
+                }
+                document.extend_from_slice(piece);
             }
+            copied = at.end;
         }
+        Ok(document)
     }
 
     /// Take the value that `token` stands for. `None` when `token` is any other text.
@@ -164,7 +198,6 @@ pub(crate) fn into_string_lossy(mut value: Zeroizing<Vec<u8>>) -> String {
 mod tests {
     use super::*;
     use crate::{
-        cancel::Cancel,
         config::InnerCipherConfig,
         crypt::ciphers::Cipher,
         db::{CustomDataValue, Database, Entry},
@@ -317,7 +350,7 @@ mod tests {
         let xml = encrypt(&xml, &config);
         let (document, values) =
             unprotect_xml(xml.as_bytes(), &mut *cipher(&config), &Cancel::never()).unwrap();
-        let document = String::from_utf8(document).unwrap();
+        let document = std::str::from_utf8(&document).unwrap();
 
         // The pass found and decrypted them all: three for the database's protected types.
         assert_eq!((values.values.len(), values.plain.texts.len()), (3, 2));
@@ -411,8 +444,10 @@ mod tests {
         let mut second = ProtectedValues::new().unwrap();
         first.enter(&BytesStart::new("String"));
         second.enter(&BytesStart::new("String"));
-        let token = first.defer(&BytesStart::new("Value"), b"one".to_vec().into());
-        let other = second.defer(&BytesStart::new("Value"), b"two".to_vec().into());
+        first.defer(&BytesStart::new("Value"), 0..0, b"one".to_vec().into());
+        second.defer(&BytesStart::new("Value"), 0..0, b"two".to_vec().into());
+        let token = first.replacements[0].1.clone();
+        let other = second.replacements[0].1.clone();
 
         assert_ne!(token, other);
         assert!(first.take(&other).is_none());
@@ -462,6 +497,25 @@ mod tests {
                 "{:?}",
                 bytes
             );
+        }
+    }
+
+    /// The tokens here are longer than the values, and the other way round.
+    #[test]
+    fn the_document_fits_its_buffer() {
+        let config = InnerCipherConfig::ChaCha20;
+        for value in ["pin".to_string(), "long ".repeat(100)] {
+            let xml = document(
+                "",
+                &format!(
+                    r#"<String><Key>A</Key><Value Protected="True">{{{{{value}}}}}</Value></String>
+                    <String><Key>B</Key><Value Protected="True">{{{{{value}}}}}</Value></String>"#
+                ),
+            );
+            let xml = encrypt(&xml, &config);
+            let (document, _) = unprotect_xml(xml.as_bytes(), &mut *cipher(&config), &Cancel::never()).unwrap();
+            assert_ne!(document.len(), xml.len());
+            assert_eq!(document.capacity(), document.len());
         }
     }
 

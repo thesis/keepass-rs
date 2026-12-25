@@ -22,13 +22,11 @@ pub(crate) fn unprotect_xml(
     xml: &[u8],
     inner_decryptor: &mut dyn Cipher,
     cancel: &Cancel<'_>,
-) -> Result<(Vec<u8>, ProtectedValues), ParseXmlError> {
+) -> Result<(Zeroizing<Vec<u8>>, ProtectedValues), ParseXmlError> {
     // The reader skips a byte order mark without counting it in its positions.
     let xml = xml.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(xml);
 
     let mut values = ProtectedValues::new().map_err(UnprotectError::from)?;
-    let mut document = Vec::with_capacity(xml.len());
-    let mut copied = 0;
 
     let mut reader = Reader::from_reader(xml);
     let mut next_check = 0u64;
@@ -45,16 +43,14 @@ pub(crate) fn unprotect_xml(
                 let (start, end) = (content.start as usize, content.end as usize);
 
                 #[allow(clippy::indexing_slicing)] // the reader's positions are within the document
-                let (before, value) = (&xml[copied..start], &xml[start..end]);
+                let value = &xml[start..end];
 
                 let value = base64_engine::STANDARD
                     .decode(value.trim_ascii())
                     .map_err(UnprotectError::from)?;
                 let value = Zeroizing::new(inner_decryptor.decrypt(&value).map_err(UnprotectError::from)?);
 
-                document.extend_from_slice(before);
-                document.extend_from_slice(values.defer(&element, value).as_bytes());
-                copied = end;
+                values.defer(&element, start..end, value);
             }
             Event::Start(element) => values.enter(&element),
             Event::End(_) => values.leave(),
@@ -63,8 +59,9 @@ pub(crate) fn unprotect_xml(
         }
     }
 
-    #[allow(clippy::indexing_slicing)] // the reader's positions are within the document
-    document.extend_from_slice(&xml[copied..]);
+    let document = values
+        .document(xml, cancel)
+        .map_err(|_| ParseXmlError::Cancelled)?;
 
     Ok((document, values))
 }
