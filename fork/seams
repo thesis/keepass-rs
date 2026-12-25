@@ -37,8 +37,15 @@ fork-only  tests/cancel_open.rs           stops an open at every step
 72         src/compression.rs             gunzip a megabyte at a time into a zeroizing buffer
 86         src/crypt/ciphers.rs           decrypt in place a megabyte at a time
 66         src/format/hmac_block_stream.rs  HMAC a block in pieces; refuse a short block header
-82         src/format/xml_db/mod.rs       parse through the cancellable reader; history versions with other UUIDs
-14         src/format/xml_db/protected.rs   consult the cancel check while decrypting protected values
+98         src/format/xml_db/mod.rs       parse through the cancellable reader; history versions with other UUIDs; deferred values
+
+## Protected values
+
+fork-only  src/format/xml_db/deferred.rs  holds the decrypted values while serde reads the document
+fork-only  tests/no_plain_copies.rs       looks for protected values in the memory an open frees
+38         src/format/xml_db/protected.rs  put a token in place of each value; also the cancel check
+26         src/format/xml_db/entry.rs     a protected field takes its value; also history versions by their entry's ID
+11         src/format/xml_db/group.rs     pass the values on to the entries
 
 ## Header length checks
 
@@ -47,7 +54,6 @@ fork-only  tests/malformed_headers.rs     truncated and mutated headers give err
 39         src/format/kdbx3.rs            refuse short header fields; KDF parameters without a key
 13         src/format/mod.rs              get_slice, a bounds-checked slice that cannot overflow
 30         src/format/variant_dictionary.rs  refuse short values
-14         src/format/xml_db/entry.rs     look a history version up by its entry's ID
 
 ## Timestamps in jiff
 
@@ -57,7 +63,7 @@ fork-only  tests/malformed_headers.rs     truncated and mutated headers give err
 21         src/db/types/meta.rs           jiff DateTime
 9          src/db/types/mod.rs            jiff DateTime
 71         src/db/types/times.rs          jiff DateTime in Times and its helpers
-45         src/format/xml_db/meta.rs      jiff DateTime
+60         src/format/xml_db/meta.rs      jiff DateTime; a protected attachment takes its deferred value
 15         src/format/xml_db/times.rs     jiff DateTime
 131        src/format/xml_db/timestamp.rs   parse and format with jiff; refuse a Base64 timestamp under 8 bytes
 9          tests/merge_attachments.rs     jiff DateTime

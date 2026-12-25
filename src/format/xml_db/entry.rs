@@ -14,6 +14,7 @@ use crate::{
     db::{AttachmentId, Color, EntryId, EntryMut, GroupId},
     format::xml_db::{
         custom_serde::{cs_bool, cs_opt_bool, cs_opt_fromstr, cs_opt_string},
+        deferred::{into_string_lossy, ProtectedValues},
         meta::CustomData,
         tags::split_tags,
         times::Times,
@@ -86,6 +87,7 @@ impl Entry {
         mut target: crate::db::EntryMut<'_>,
         attachments: &HashMap<crate::db::AttachmentId, crate::db::Attachment>,
         custom_icons: &HashMap<crate::db::CustomIconId, crate::db::CustomIcon>,
+        protected: &mut ProtectedValues,
     ) -> Result<(), UnprotectError> {
         target.icon = if let Some(ci) = self.custom_icon_uuid.and_then(|ci| {
             let icon_id = crate::db::CustomIconId::from_uuid(ci.0);
@@ -106,10 +108,12 @@ impl Entry {
         for field in self.string_fields {
             let fval = field.value.value.unwrap_or_default();
             let value = if field.value.protected {
-                let fval = base64_engine::STANDARD.decode(fval)?;
-                let fval = String::from_utf8_lossy(&fval).to_string();
+                let fval = match protected.take(&fval) {
+                    Some(value) => value,
+                    None => base64_engine::STANDARD.decode(fval)?.into(),
+                };
 
-                crate::db::Value::protected(fval)
+                crate::db::Value::protected(into_string_lossy(fval))
             } else {
                 crate::db::Value::unprotected(fval)
             };
@@ -144,7 +148,7 @@ impl Entry {
                 }
 
                 let historical = EntryMut::new_historical(target.database_mut(), owner, Some(i));
-                e.xml_to_db_handle(historical, attachments, custom_icons)?;
+                e.xml_to_db_handle(historical, attachments, custom_icons, protected)?;
             }
         }
 

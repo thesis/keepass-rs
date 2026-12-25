@@ -208,6 +208,32 @@ about 4 to 6 ms, a megabyte of HMAC-SHA-256. After the last consultation
 the parsed XML becomes a `Database` (about 5 ms for 200 entries; it grows
 with the entries, not with attachments). Tests: `tests/cancel_open.rs`.
 
+## Protected values stay out of the XML document
+
+Protected values share one key stream in document order, and serde does
+not keep that order. So a pass over the XML decrypts them before serde
+reads it (`src/format/xml_db/protected.rs`). Upstream writes the results
+back into the document, which puts every password of the database into
+one plain buffer and then into the strings of quick-xml and serde.
+
+Here the pass writes a token in place of each value, and keeps the values
+in a list that is zeroed on drop (`src/format/xml_db/deferred.rs`, new).
+serde reads only tokens. An entry's string and an attachment in
+`Meta/Binaries` then take their value from the list, and it moves into
+`Value::Protected` without a copy. Each document's tokens hold a random
+number, so text in a file cannot name a value.
+
+Any other element marked `Protected` has no protected type in the
+`Database`. Its value reads as before, as Base64 text in an ordinary
+string. The document holds an XML entity for it, which the deserializer
+resolves.
+
+`tests/no_plain_copies.rs` opens a database under an allocator that looks
+for the protected values in every block as it is freed.
+
+KDBX3 files share this code. One copy remains there: the buffers that
+decompress a protected attachment.
+
 ## Timestamps: jiff, not chrono
 
 Every public timestamp is a `jiff::civil::DateTime` here, where upstream
