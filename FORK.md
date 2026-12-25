@@ -242,16 +242,17 @@ copies it into a buffer that is zeroed on drop and zeroes it in the
 payload at once. The hashes and ciphers that take the key zero their
 state on drop, which needs the `zeroize` features `Cargo.toml` turns on.
 
-The rest of the payload matters too: it has the attachments in the clear,
-also those a file marks protected. `src/wiping.rs` (new) has the buffers
-and gzip streams that handle a payload, on save and on open, and for
-KDBX3 as for KDBX4. A buffer zeroes its old allocation when it grows. A
-gzip stream is reset before it is dropped, since miniz_oxide zeroes its
-window and its tables on a reset and not on a drop. `flate2`'s gzip
-encoders have no reset, so the save compresses with the deflate encoder
-and writes the gzip header and trailer itself. The outer ciphers zero
-their state on drop, through the `zeroize` features of `aes`, `cbc` and
-`twofish`.
+The rest of the payload matters too: it has the attachments in the
+clear, also those a file marks protected. `src/wiping.rs` (new) has the
+buffers and gzip streams that handle a payload, on save and on open, and
+for KDBX3 as for KDBX4. A buffer zeroes its old allocation when it
+grows. A gzip stream is reset before it is dropped, since miniz_oxide
+zeroes its window and its tables on a reset and not on a drop. That
+holds for `flate2`'s default backend. A build that turns on another one,
+such as zlib-rs, may keep them. `flate2`'s gzip encoders have no reset,
+so the save compresses with the deflate encoder and writes the gzip
+header and trailer itself. The outer ciphers zero their state on drop,
+through the `zeroize` features of `aes`, `cbc` and `twofish`.
 
 What still leaves copies in freed memory or on the stack:
 
