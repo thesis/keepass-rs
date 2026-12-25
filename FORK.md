@@ -231,7 +231,15 @@ resolves.
 `tests/no_plain_copies.rs` opens a database under an allocator that looks
 for the protected values in every block as it is freed.
 
-KDBX3 files share this code. One copy remains there: the buffers that
+The inner stream key opens every protected value. It sits in a KDBX4
+file's decrypted payload, next to the XML that holds them. The parser
+copies it into a buffer that is zeroed on drop and zeroes it in the
+payload at once. The hashes and ciphers that take the key zero their
+state on drop, which needs the `zeroize` features `Cargo.toml` turns on.
+For a compressed file, gunzip's own window can still hold the key when
+it is freed. The buffers that build a payload on save hold it too.
+
+KDBX3 files share the XML code. One copy remains there: the buffers that
 decompress a protected attachment.
 
 ## Timestamps: jiff, not chrono

@@ -280,7 +280,7 @@ fn decrypt_kdbx4_payload(
     })?;
     decrypted.truncate(plaintext_len);
 
-    let payload = match outer_header.compression_config {
+    let mut payload = match outer_header.compression_config {
         CompressionConfig::None => decrypted,
         CompressionConfig::GZip => {
             let payload = gunzip_cancellable(&decrypted, cancel).map_err(|e| match e {
@@ -293,7 +293,7 @@ fn decrypt_kdbx4_payload(
     };
 
     // KDBX4 has inner header, too - parse it
-    let (header_attachments, mut inner_header, body_start) = parse_inner_header(&payload, cancel)
+    let (header_attachments, mut inner_header, body_start) = parse_inner_header(&mut payload, cancel)
         .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::InnerHeader(e))))?;
 
     // initialize the inner decryptor
@@ -476,9 +476,11 @@ pub enum Kdbx4OuterHeaderError {
     Incomplete(&'static str),
 }
 
+/// Parse the inner header at the start of `data`. The inner stream key moves out of `data`: its bytes
+/// there are zeroed, since the XML beside it holds the values it opens.
 #[allow(clippy::type_complexity)]
 fn parse_inner_header(
-    data: &[u8],
+    data: &mut [u8],
     cancel: &Cancel<'_>,
 ) -> Result<(Vec<Value<Vec<u8>>>, KDBX4InnerHeader, usize), Kdbx4InnerHeaderError> {
     let mut pos = 0;
@@ -515,7 +517,12 @@ fn parse_inner_header(
                 inner_random_stream = Some(InnerCipherConfig::try_from(LittleEndian::read_u32(stream_id))?);
             }
 
-            INNER_HEADER_RANDOM_STREAM_KEY => inner_random_stream_key = Some(entry_buffer.to_vec()),
+            INNER_HEADER_RANDOM_STREAM_KEY => {
+                inner_random_stream_key = Some(Zeroizing::new(entry_buffer.to_vec()));
+                if let Some(entry_buffer) = data.get_mut(pos - entry_length..pos) {
+                    entry_buffer.zeroize();
+                }
+            }
 
             #[allow(clippy::indexing_slicing)] // we check entry buffer length at the beginning of the block
             INNER_HEADER_BINARY_ATTACHMENTS => {
@@ -567,7 +574,7 @@ fn parse_inner_header(
 }
 
 #[cfg(test)]
-#[allow(clippy::indexing_slicing)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -579,10 +586,40 @@ mod tests {
             header.extend_from_slice(&[0u8; 4][..len]);
 
             assert!(matches!(
-                parse_inner_header(&header, &Cancel::never()),
+                parse_inner_header(&mut header, &Cancel::never()),
                 Err(Kdbx4InnerHeaderError::UnexpectedEof)
             ));
         }
+    }
+
+    #[test]
+    fn inner_stream_key_moves_out_of_the_payload() {
+        let entry = |entry_type: u8, content: &[u8]| {
+            let mut entry = vec![entry_type];
+            entry.extend_from_slice(&(content.len() as u32).to_le_bytes());
+            entry.extend_from_slice(content);
+            entry
+        };
+        // The key is also in the first of two key entries, of which the last counts.
+        let payload = |first: &[u8], last: &[u8]| {
+            [
+                entry(INNER_HEADER_RANDOM_STREAM_KEY, first),
+                entry(INNER_HEADER_RANDOM_STREAM_ID, &3u32.to_le_bytes()),
+                entry(INNER_HEADER_RANDOM_STREAM_KEY, last),
+                entry(INNER_HEADER_BINARY_ATTACHMENTS, b"\0attachment"),
+                entry(INNER_HEADER_END, b""),
+                b"<KeePassFile>".to_vec(),
+            ]
+            .concat()
+        };
+
+        let mut data = payload(&[7; 64], &[9; 32]);
+        let (attachments, header, body_start) = parse_inner_header(&mut data, &Cancel::never()).unwrap();
+
+        assert_eq!(*header.inner_random_stream_key, [9; 32]);
+        assert_eq!(attachments, [Value::unprotected(b"attachment".to_vec())]);
+        assert_eq!(&data[body_start..], b"<KeePassFile>");
+        assert_eq!(data, payload(&[0; 64], &[0; 32]));
     }
 
     #[test]
@@ -592,7 +629,7 @@ mod tests {
         header.extend_from_slice(&[0u8; 16]);
 
         assert!(matches!(
-            parse_inner_header(&header, &Cancel::never()),
+            parse_inner_header(&mut header, &Cancel::never()),
             Err(Kdbx4InnerHeaderError::UnexpectedEof)
         ));
     }
