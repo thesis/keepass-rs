@@ -601,4 +601,19 @@ mod kdb_tests {
             Err(DatabaseOpenError::UnexpectedEof)
         ));
     }
+
+    #[test]
+    fn a_key_file_with_a_short_key() {
+        let key_file = "<KeyFile><Key><Data>AAAA</Data></Key></KeyFile>";
+        let key = DatabaseKey::new().with_keyfile(&mut key_file.as_bytes()).unwrap();
+        let file = kdb_file(
+            &[0x05],
+            &DatabaseKey::new().with_password(&crate::test_credentials::new_password()),
+        );
+
+        assert!(matches!(
+            parse_kdb(&file, &key),
+            Err(DatabaseOpenError::Key(DatabaseKeyError::InvalidKeyFile))
+        ));
+    }
 }

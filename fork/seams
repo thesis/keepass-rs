@@ -54,7 +54,7 @@ fork-only  tests/no_plain_copies.rs       looks for secrets in the memory an ope
 ## Header length checks
 
 fork-only  tests/malformed_headers.rs     truncated and mutated headers give errors
-129        src/format/kdb.rs              refuse short numbers and excess padding; KDF parameters without a key; keys and payload zeroed
+146        src/format/kdb.rs              refuse short numbers and excess padding; KDF parameters without a key; keys and payload zeroed
 76         src/format/kdbx3.rs            refuse short header fields; KDF parameters without a key; wipe the payload and the keys
 13         src/format/mod.rs              get_slice, a bounds-checked slice that cannot overflow
 30         src/format/variant_dictionary.rs  refuse short values
