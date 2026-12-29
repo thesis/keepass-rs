@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::hint::black_box;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 
@@ -250,8 +251,8 @@ fn no_operation_leaves_a_secret_in_ordinary_memory() {
     alone("child_checks_every_operation");
 }
 
-/// The scan finds what is there: a copy on the heap, and what an ordinary
-/// call has on its stack while it runs.
+/// The scan finds what is there: a copy on the heap, one in a static, and what
+/// an ordinary call has on its stack while it runs.
 #[test]
 fn a_scan_finds_a_secret_in_ordinary_memory() {
     alone("child_finds_what_is_there");
@@ -305,6 +306,15 @@ fn child_finds_what_is_there() {
     assert_eq!(s.scanner.scan().ordinary, ["plaintext"]);
     drop(copy);
 
+    // A page of the program's own file, until something is written to it.
+    let s = secrets();
+    for (to, from) in COPY.iter().zip(s.plain.expose()) {
+        to.store(*from, Ordering::Relaxed);
+    }
+    black_box(&COPY);
+    assert_eq!(s.scanner.scan().ordinary, ["plaintext"], "in a static");
+    COPY.iter().for_each(|to| to.store(0, Ordering::Relaxed));
+
     let s = secrets();
     let mut inside = Found::default();
     on_the_ordinary_stack(&s.inner, &s.sealed, || inside = s.scanner.scan());
@@ -315,6 +325,8 @@ fn child_finds_what_is_there() {
     // What is left depends on the compiler.
     println!("an ordinary call leaves {:?}", s.scanner.scan().ordinary);
 }
+
+static COPY: [AtomicU8; VALUE] = [const { AtomicU8::new(7) }; VALUE];
 
 /// The same work as a reveal, where most programs do it. `look` runs before
 /// it returns.
@@ -343,11 +355,15 @@ mod system {
             let mut words = line.split_ascii_whitespace();
             let first = words.next().unwrap_or_default();
             if first == "VmFlags:" {
-                if readable {
-                    out.last_mut().unwrap().locked = words.any(|flag| flag == "lo");
+                let flags: Vec<_> = words.collect();
+                if readable && flags.contains(&"pf") {
+                    // The kernel's own page, which nothing here can write.
+                    out.pop();
+                } else if readable {
+                    out.last_mut().unwrap().locked = flags.contains(&"lo");
                 }
             } else if let Some((start, end)) = first.split_once('-') {
-                readable = words.next().unwrap().starts_with('r') && !line.ends_with("[vvar]");
+                readable = words.next().unwrap().starts_with('r');
                 if readable {
                     let hex = |text| usize::from_str_radix(text, 16).unwrap();
                     let (start, end) = (hex(start), hex(end));
@@ -377,9 +393,9 @@ mod system {
     use mach2::vm_prot::{VM_PROT_READ, VM_PROT_WRITE};
     use mach2::vm_region::{vm_region_basic_info_64, VM_REGION_BASIC_INFO_64};
 
-    /// Leaves out memory that the program could not even make writable:
-    /// nothing can have put a secret there. That is the system's libraries,
-    /// which are gigabytes.
+    /// Leaves out what this process never wrote, so where no secret can be:
+    /// memory it could not even make writable, and pages that still are what
+    /// their file has. The system's libraries are gigabytes of both.
     pub(super) fn regions() -> Vec<Region> {
         let mut out = Vec::new();
         let mut at = 0;
@@ -407,9 +423,43 @@ mod system {
                 let (start, end) = (at as usize, (at + size) as usize);
                 // How often the program asked for the lock.
                 let locked = info.user_wired_count > 0;
-                out.push(Region { start, end, locked });
+                if locked {
+                    out.push(Region { start, end, locked });
+                } else {
+                    push_written(start, end, &mut out);
+                }
             }
             at += size;
+        }
+    }
+
+    /// Adds the parts of an unlocked region that this process may have
+    /// written.
+    fn push_written(start: usize, end: usize, out: &mut Vec<Region>) {
+        // From `sys/mman.h`: changed, by this process or another; written
+        // out; copied when it was written; or with no file behind it.
+        const WRITTEN: u8 = 0x4 | 0x10 | 0x20 | 0x40 | 0x80;
+        // SAFETY: takes a plain number.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let mut pages = vec![0u8; (end - start).div_ceil(page).min(1 << 16)];
+        for from in (start..end).step_by(pages.len() * page) {
+            let len = (end - from).min(pages.len() * page);
+            // SAFETY: the kernel writes one byte for each page to `pages`.
+            let asked = unsafe { libc::mincore(from as *const _, len, pages.as_mut_ptr().cast()) };
+            for (i, flags) in pages.iter().take(len.div_ceil(page)).enumerate() {
+                if asked == 0 && flags & WRITTEN == 0 {
+                    continue;
+                }
+                let start = from + i * page;
+                match out.last_mut() {
+                    Some(last) if last.end == start && !last.locked => last.end += page,
+                    _ => out.push(Region {
+                        start,
+                        end: start + page,
+                        locked: false,
+                    }),
+                }
+            }
         }
     }
 
