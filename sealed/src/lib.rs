@@ -49,9 +49,9 @@
 //!
 //! New keys need random bytes, and the generator may keep some of what it
 //! gives. On Windows it does: the last 16 bytes of each request stay in
-//! ordinary memory until a later one. SymCrypt, the library behind it, has
-//! them in `previousBlock` in `aesCtrDrbg.c`, for a check that FIPS 140-2
-//! asks for.
+//! ordinary memory until a later one. The likely place is `previousBlock` in
+//! `aesCtrDrbg.c` of SymCrypt, the library behind it, which keeps them for a
+//! check that FIPS 140-2 asks for.
 //!
 //! So a key is never what the generator gave. This crate asks for 64 bytes,
 //! and the key is their SHA-512 hash, made on the locked stack. The 16 bytes
