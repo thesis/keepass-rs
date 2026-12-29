@@ -251,6 +251,8 @@ fn rounds(hash: &[u8], counter: u32) -> Vec<Vec<u8>> {
 
 struct Run {
     steps: usize,
+    /// How many of those were a whole atomic operation, on ARM.
+    sequences: usize,
     /// Every change to ordinary memory: the address and the bytes.
     writes: Vec<(u64, Vec<u8>)>,
     /// What was found, with the first and last step it was there.
@@ -380,6 +382,7 @@ fn trace(operation: &str, s: &Secrets) -> Run {
 
     let mut run = Run {
         steps: 0,
+        sequences: 0,
         writes: Vec::new(),
         found: BTreeMap::new(),
         left_in_memory: Vec::new(),
@@ -391,11 +394,13 @@ fn trace(operation: &str, s: &Secrets) -> Run {
         if processor::is_trap(code) {
             break;
         }
-        ptrace(libc::PTRACE_SINGLESTEP, pid, 0);
-        assert_eq!(wait(pid), libc::SIGTRAP);
+        if processor::pass_an_exclusive_sequence(pid) {
+            run.sequences += 1;
+        } else {
+            ptrace(libc::PTRACE_SINGLESTEP, pid, 0);
+            assert_eq!(wait(pid), libc::SIGTRAP);
+        }
         run.steps += 1;
-        // An atomic operation made of several instructions never succeeds
-        // one step at a time.
         assert!(run.steps < 5_000_000, "it does not end");
         if processor::is_system_call(code) && ordinary_regions(pid) != memory.regions {
             // It mapped memory, or locked it.
@@ -439,8 +444,9 @@ fn parent(operation: &str) -> bool {
     let (first, second) = (secrets(), secrets());
     let (a, b) = (trace(operation, &first), trace(operation, &second));
     println!(
-        "== {operation}: {} instructions, {} kB of ordinary memory watched",
+        "== {operation}: {} steps, {} of them a whole atomic operation, {} kB of ordinary memory watched",
         a.steps,
+        a.sequences,
         a.ordinary / 1024
     );
     if a.found.is_empty() {
@@ -591,6 +597,11 @@ mod processor {
 
         /// The pointer is past the trap already.
         pub(in super::super) fn pass_the_trap(_: i32) {}
+
+        /// An atomic operation is one instruction here.
+        pub(in super::super) fn pass_an_exclusive_sequence(_: i32) -> bool {
+            false
+        }
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -617,9 +628,74 @@ mod processor {
             let r = unsafe { libc::ptrace(libc::PTRACE_SETREGSET, pid, super::NT_PRSTATUS, &io) };
             assert_eq!(r, 0);
         }
+
+        /// The longest sequence looked for.
+        const LONGEST: usize = 16;
+
+        /// Where a sequence that starts with the first of `code` can go on:
+        /// after its exclusive store, and where it branches to before that.
+        /// In instructions from the first.
+        fn ways_out(code: &[u32]) -> Option<Vec<i64>> {
+            // Loads and stores of one register or a pair. A pair of 32-bit
+            // registers has the same bits as `casp`, which is one step.
+            let is = |code: u32, what| code & 0x3fc0_0000 == what && (code >> 31 != 0 || code & 1 << 21 == 0);
+            let (load, store) = (0x0840_0000, 0x0800_0000);
+            if !is(*code.first()?, load) {
+                return None;
+            }
+            let end = code.iter().position(|c| is(*c, store))? + 1;
+            let signed = |bits: u32, len: u32| i64::from(((bits << (32 - len)) as i32) >> (32 - len));
+            let mut out = vec![end as i64];
+            for (at, code) in code.iter().enumerate().take(end) {
+                let by = match code {
+                    c if c & 0xff00_0010 == 0x5400_0000 || c & 0x7e00_0000 == 0x3400_0000 => signed(c >> 5, 19),
+                    c if c & 0x7e00_0000 == 0x3600_0000 => signed(c >> 5, 14),
+                    _ => continue,
+                };
+                out.push(at as i64 + by);
+            }
+            out.retain(|to| !(0..end as i64).contains(to));
+            Some(out)
+        }
+
+        /// Runs from an exclusive load to the store that belongs to it as
+        /// one step, if that is what is next. A stop in between makes the
+        /// store fail, and the program tries for ever.
+        ///
+        /// They are few instructions with no other store, so all they write
+        /// is seen after them.
+        pub(in super::super) fn pass_an_exclusive_sequence(pid: i32) -> bool {
+            let from = super::next_instruction(pid);
+            let at = |i: i64| from.wrapping_add_signed(4 * i);
+            let code: Vec<u32> = (0..LONGEST as i64)
+                .map(|i| super::super::peek(pid, at(i)) as u32)
+                .collect();
+            let Some(out) = ways_out(&code) else {
+                return false;
+            };
+            let poke = |to: u64, code: i64| {
+                // SAFETY: writes a word of the child's code.
+                assert_eq!(unsafe { libc::ptrace(libc::PTRACE_POKETEXT, pid, to, code) }, 0);
+            };
+            let before: Vec<i64> = out.iter().map(|i| super::super::peek(pid, at(*i))).collect();
+            for i in &out {
+                let word = super::super::peek(pid, at(*i));
+                poke(at(*i), word & !0xffff_ffff | 0xd420_0000);
+            }
+            super::super::ptrace(libc::PTRACE_CONT, pid, 0);
+            assert_eq!(super::super::wait(pid), libc::SIGTRAP);
+            // In reverse, as two words can overlap.
+            for (i, word) in out.iter().zip(before).rev() {
+                let now = super::super::peek(pid, at(*i));
+                poke(at(*i), now & !0xffff_ffff | word & 0xffff_ffff);
+            }
+            let now = super::next_instruction(pid);
+            assert!(out.iter().any(|i| at(*i) == now), "it went past the sequence");
+            true
+        }
     }
 
-    pub(super) use codes::{is_system_call, is_trap, pass_the_trap};
+    pub(super) use codes::{is_system_call, is_trap, pass_an_exclusive_sequence, pass_the_trap};
 }
 
 fn wait(pid: i32) -> i32 {
