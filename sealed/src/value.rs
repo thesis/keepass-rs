@@ -78,6 +78,17 @@ impl StreamKey {
         })
     }
 
+    /// The key that new values are under, for a test to search for.
+    #[cfg(all(test, not(miri), any(target_os = "linux", target_os = "macos", windows)))]
+    pub(crate) fn of_new_values() -> Result<Arc<Self>, Error> {
+        memory_key()
+    }
+
+    #[cfg(all(test, not(miri), any(target_os = "linux", target_os = "macos", windows)))]
+    pub(crate) fn secret(&self) -> &[u8] {
+        self.secret.expose()
+    }
+
     /// Encrypts or decrypts `piece`, which starts `skip` bytes into the
     /// value at `place`. Its locals hold the key: call it on a locked stack
     /// only.

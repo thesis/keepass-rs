@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use sha2::{Digest, Sha512};
@@ -78,11 +78,14 @@ struct Found {
 /// for one from the middle of its work.
 struct Scanner {
     ask: mpsc::SyncSender<mpsc::SyncSender<Found>>,
+    pieces: Arc<Mutex<Pieces>>,
 }
 
 impl Scanner {
     fn new(pieces: Pieces) -> Self {
         let (ask, asked) = mpsc::sync_channel::<mpsc::SyncSender<Found>>(0);
+        let pieces = Arc::new(Mutex::new(pieces));
+        let shared = pieces.clone();
         std::thread::spawn(move || {
             // The copy it searches is a secret too, and so is what the
             // search leaves on its stack.
@@ -90,11 +93,21 @@ impl Scanner {
             let mut stack = LockedStack::new().unwrap();
             for answer in asked {
                 let mut found = Found::default();
-                scan(&pieces, &mut buffer, &mut stack, &mut found);
+                scan(&shared.lock().unwrap(), &mut buffer, &mut stack, &mut found);
                 answer.send(found).unwrap();
             }
         });
-        Self { ask }
+        Self { ask, pieces }
+    }
+
+    /// Looks for one more secret from now on.
+    fn add(&self, secret: &[u8], what: &'static str) {
+        let mut pieces = self.pieces.lock().unwrap();
+        let add = || {
+            pieces.add(secret, what);
+            Ok(())
+        };
+        LockedStack::new().unwrap().run(add).unwrap();
     }
 
     fn scan(&self) -> Found {
@@ -116,6 +129,7 @@ fn scan(pieces: &Pieces, buffer: &mut ShroudedBytes, stack: &mut LockedStack, fo
         } else {
             &mut found.ordinary
         };
+        let mut before = to.len();
         let mut at = region.start;
         while at < region.end {
             let len = buffer.len().min(region.end - at);
@@ -131,6 +145,14 @@ fn scan(pieces: &Pieces, buffer: &mut ShroudedBytes, stack: &mut LockedStack, fo
                     .unwrap();
             } else {
                 missed += len;
+                println!("could not read {len} bytes at {at:x}: {}", region.about);
+            }
+            if !region.locked && to.len() > before {
+                let mut what = to[before..].to_vec();
+                what.dedup();
+                let pieces = to.len() - before;
+                println!("{pieces} pieces of {what:?} near {at:x} in {}", region.about);
+                before = to.len();
             }
             let next = at + len;
             at = if next < region.end { next - OVERLAP } else { next };
@@ -156,6 +178,8 @@ struct Region {
     start: usize,
     end: usize,
     locked: bool,
+    /// What the system says of it, to explain a finding.
+    about: String,
 }
 
 const VALUE: usize = 40;
@@ -208,8 +232,11 @@ fn secrets() -> Secrets {
 /// work it does on a locked stack, then what is there after it.
 fn watch<R>(secrets: &Secrets, call: impl FnOnce() -> R) -> (Vec<Found>, Found, R) {
     let (to, seen) = mpsc::channel();
-    let ask = secrets.scanner.ask.clone();
-    let look = Box::new(move || to.send(Scanner { ask: ask.clone() }.scan()).unwrap());
+    let scanner = Scanner {
+        ask: secrets.scanner.ask.clone(),
+        pieces: secrets.scanner.pieces.clone(),
+    };
+    let look = Box::new(move || to.send(scanner.scan()).unwrap());
     BEFORE_THE_END.set(Some(look));
     let result = call();
     BEFORE_THE_END.set(None);
@@ -283,6 +310,24 @@ fn child_checks_every_operation() {
         SealedValue::seal(s.plain.expose()).unwrap()
     });
     drop(new);
+    // The keys this crate makes itself. The system's random generator must
+    // keep no copy either.
+    let own = StreamKey::of_new_values().unwrap();
+    s.scanner.add(own.secret(), "key of new values");
+    let writers: Vec<_> = (0..8)
+        .map(|_| StreamWriter::new(Cipher::ChaCha20).unwrap())
+        .collect();
+    for writer in &writers {
+        s.scanner.add(writer.inner_key().expose(), "new file's inner key");
+    }
+    let found = s.scanner.scan();
+    assert_eq!(found.ordinary, [""; 0], "new keys");
+    for what in ["key of new values", "new file's inner key"] {
+        assert!(found.locked.contains(&what), "no {what} in {found:?}");
+    }
+    println!("new keys     nothing in ordinary memory");
+    drop((own, writers));
+
     // Random bytes are seldom text, so this ends with an error, after it
     // has opened the value.
     let _ = check("reveal_text", &s, &opening, || value.reveal_text());
@@ -371,6 +416,7 @@ mod system {
                         start,
                         end,
                         locked: false,
+                        about: line.to_owned(),
                     });
                 }
             }
@@ -424,7 +470,13 @@ mod system {
                 // How often the program asked for the lock.
                 let locked = info.user_wired_count > 0;
                 if locked {
-                    out.push(Region { start, end, locked });
+                    let about = String::new();
+                    out.push(Region {
+                        start,
+                        end,
+                        locked,
+                        about,
+                    });
                 } else {
                     push_written(start, end, &mut out);
                 }
@@ -457,6 +509,7 @@ mod system {
                         start,
                         end: start + page,
                         locked: false,
+                        about: format!("the region from {from:x}, page flags {flags:x}"),
                     }),
                 }
             }
@@ -522,13 +575,18 @@ pub(crate) mod system {
             );
             if info.State == MEM_COMMIT && info.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0 {
                 for start in (start..end).step_by(PAGE) {
-                    let locked = is_locked(start);
+                    let flags = working_set_flags(start);
+                    let locked = flags & VALID != 0 && flags & LOCKED != 0;
                     match out.last_mut() {
                         Some(last) if last.end == start && last.locked == locked => last.end += PAGE,
                         _ => out.push(Region {
                             start,
                             end: start + PAGE,
                             locked,
+                            about: format!(
+                                "type {:x}, allocated at {:p}, protection {:x}, working set {flags:x}",
+                                info.Type, info.AllocationBase, info.Protect
+                            ),
                         }),
                     }
                 }
@@ -537,7 +595,7 @@ pub(crate) mod system {
         }
     }
 
-    fn is_locked(page: usize) -> bool {
+    fn working_set_flags(page: usize) -> usize {
         // SAFETY: plain data, for which zero is a value.
         let mut info: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
         info.VirtualAddress = page as *mut _;
@@ -546,8 +604,7 @@ pub(crate) mod system {
         let asked = unsafe { QueryWorkingSetEx(GetCurrentProcess(), (&raw mut info).cast(), size) };
         assert_ne!(asked, 0);
         // SAFETY: both members of the union are the same plain number.
-        let flags = unsafe { info.VirtualAttributes.Flags };
-        flags & VALID != 0 && flags & LOCKED != 0
+        unsafe { info.VirtualAttributes.Flags }
     }
 
     pub(super) fn read(at: usize, to: &mut [u8]) -> bool {
