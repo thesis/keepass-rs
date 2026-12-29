@@ -131,21 +131,31 @@ fn scan(pieces: &Pieces, buffer: &mut ShroudedBytes, stack: &mut LockedStack, fo
         };
         let mut before = to.len();
         let mut at = region.start;
+        // A page that cannot be read makes a longer read fail. Only that
+        // page may be left out, so then it reads up to the end of one page.
+        let mut one_page = false;
         while at < region.end {
-            let len = buffer.len().min(region.end - at);
-            let is_own = at < own + buffer.len() && own < at + len;
+            let to_page_end = (at + OVERLAP + 1).next_multiple_of(4096);
+            let next = if one_page { to_page_end } else { at + buffer.len() }.min(region.end);
+            let is_own = at < own + buffer.len() && own < next;
+            let piece = &mut buffer[..next - at];
             if is_own {
-            } else if system::read(at, &mut buffer[..len]) {
-                read += len;
+            } else if system::read(at, piece) {
+                read += piece.len();
                 stack
                     .run(|| {
-                        pieces.look(&buffer[..len], to);
+                        pieces.look(piece, to);
                         Ok(())
                     })
                     .unwrap();
+            } else if !one_page {
+                one_page = true;
+                continue;
             } else {
-                missed += len;
-                println!("could not read {len} bytes at {at:x}: {}", region.about);
+                missed += next - at;
+                println!("could not read the page before {next:x}: {}", region.about);
+                at = next;
+                continue;
             }
             if !region.locked && to.len() > before {
                 let mut what = to[before..].to_vec();
@@ -154,7 +164,7 @@ fn scan(pieces: &Pieces, buffer: &mut ShroudedBytes, stack: &mut LockedStack, fo
                 println!("{pieces} pieces of {what:?} near {at:x} in {}", region.about);
                 before = to.len();
             }
-            let next = at + len;
+            one_page = false;
             at = if next < region.end { next - OVERLAP } else { next };
         }
     }
