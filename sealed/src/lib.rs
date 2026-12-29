@@ -76,14 +76,18 @@
 //! | WebAssembly and all others | builds; each call returns an error | |
 //!
 //! Signals matter because a handler may run on an alternate stack, which is
-//! ordinary memory, and the kernel saves every register there first. Windows
+//! ordinary memory, and the kernel saves every register there first. On
+//! macOS the signals for a fault, such as an access to a guard page, cannot
+//! wait: the call would hang. A bug in a call can so put the registers in
+//! ordinary memory there. Rust's own handler then ends the process. Windows
 //! has no signals. It delivers an exception or an asynchronous procedure
 //! call on the stack that is in use, which is the locked one here. On macOS
 //! a debugger or a crash reporter can be sent the registers by the kernel
 //! whatever a program does. That is the reader of a whole process again.
 //!
 //! Windows lets a process lock little memory: about 200 kB until it asks for
-//! more with `SetProcessWorkingSetSize`. This crate does not ask.
+//! more with `SetProcessWorkingSetSize`. This crate does not ask. One call at
+//! a time fits.
 //!
 //! # Errors
 //!

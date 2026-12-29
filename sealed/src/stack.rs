@@ -53,7 +53,8 @@ impl LockedStack {
     /// For the same reason, write only plain bytes to ordinary memory.
     ///
     /// Signals wait until it is done. The kernel would otherwise save the
-    /// registers for a handler on the thread's alternate signal stack.
+    /// registers for a handler on the thread's alternate signal stack. Those
+    /// for a fault in `work` do not wait, except on Linux.
     ///
     /// A panic in `work` goes on in the caller, after the wiping. Its message
     /// is printed from this stack, and one with a backtrace can need more
@@ -188,6 +189,18 @@ impl BlockedSignals {
             let mut all = std::mem::zeroed();
             let mut before = std::mem::zeroed();
             libc::sigfillset(&mut all);
+            // Linux ends a process that faults with the signal blocked.
+            // macOS runs the instruction again, for ever.
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            for fault in [
+                libc::SIGSEGV,
+                libc::SIGBUS,
+                libc::SIGILL,
+                libc::SIGTRAP,
+                libc::SIGFPE,
+            ] {
+                libc::sigdelset(&mut all, fault);
+            }
             (
                 libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut before),
                 before,
