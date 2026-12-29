@@ -459,7 +459,9 @@ fn parent(operation: &str) -> bool {
     println!("   left in registers:       {:?}", a.left_in_registers);
 
     let differ: Vec<_> = a.writes.iter().zip(&b.writes).filter(|(a, b)| a != b).collect();
-    // The hash that a call returns is in ordinary memory, and no secret.
+    // The hash that a call returns is in ordinary memory, and no secret. A
+    // byte that was there before is not in the write, so the two can start
+    // or end at another byte of it.
     let hash = |s: &Secrets| {
         Sha256::new()
             .chain_update(PREFIX)
@@ -467,19 +469,26 @@ fn parent(operation: &str) -> bool {
             .finalize()
     };
     let (hash_a, hash_b) = (hash(&first), hash(&second));
-    let is_in = |piece: &[u8], whole: &[u8]| whole.windows(piece.len()).any(|w| w == piece);
+    // Where the hash would start, for each place in it the write can be.
+    let starts = |write: &(u64, Vec<u8>), hash: &[u8]| -> Vec<u64> {
+        let places = hash.windows(write.1.len()).enumerate();
+        places
+            .filter(|(_, w)| *w == write.1)
+            .map(|(at, _)| write.0 - at as u64)
+            .collect()
+    };
     // So is ciphertext, which goes to one place of the value's length.
-    let lowest = differ.iter().map(|(a, _)| a.0).min().unwrap_or_default();
+    let lowest = differ.iter().map(|(a, b)| a.0.min(b.0)).min().unwrap_or_default();
     let is_ciphertext = |write: &(u64, Vec<u8>)| write.0 + write.1.len() as u64 <= lowest + VALUE as u64;
     let unexplained = differ
         .iter()
-        .filter(|(a, b)| {
-            a.0 != b.0
-                || !match operation {
-                    "sha256" => is_in(&a.1, &hash_a) && is_in(&b.1, &hash_b),
-                    "seal" | "append" => is_ciphertext(a) && is_ciphertext(b),
-                    _ => false,
-                }
+        .filter(|(a, b)| !match operation {
+            "sha256" => {
+                let starts_b = starts(b, &hash_b);
+                starts(a, &hash_a).iter().any(|at| starts_b.contains(at))
+            }
+            "seal" | "append" => is_ciphertext(a) && is_ciphertext(b),
+            _ => false,
         })
         .count();
     let same = a.writes.len() == b.writes.len() && unexplained == 0;
