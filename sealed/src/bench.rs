@@ -95,7 +95,7 @@ impl Bench {
 }
 
 /// Drops the stacks that are free, so that the next call has to make one.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux", not(miri)))]
 pub(crate) fn tests_forget_free_stacks() {
     let mut all = BENCH.stacks();
     let free = std::mem::take(&mut all.free);

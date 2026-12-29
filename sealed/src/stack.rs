@@ -71,6 +71,10 @@ impl LockedStack {
                 }
                 #[cfg(test)]
                 tests::before_the_end();
+                #[cfg(test)]
+                if tests::LEAVE_REGISTERS.get() {
+                    return;
+                }
                 registers::clear();
             });
             #[cfg(test)]
@@ -223,6 +227,8 @@ pub(crate) mod tests {
     pub(super) const PAINT: u8 = 0xa5;
 
     thread_local! {
+        /// Leaves out the clearing, to see what stays without it.
+        pub(crate) static LEAVE_REGISTERS: Cell<bool> = const { Cell::new(false) };
         /// The most stack a call of this thread used.
         pub(crate) static DEEPEST: Cell<usize> = const { Cell::new(0) };
         /// Runs on the locked stack at the end of each call of this thread.
@@ -350,6 +356,7 @@ pub(crate) mod tests {
     }
 
     /// Runs one ignored test in a process of its own.
+    #[cfg(not(miri))]
     pub(crate) fn child(test: &str) -> std::process::Output {
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([test, "--exact", "--ignored", "--nocapture"])
@@ -392,7 +399,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(miri)))]
     #[ignore = "a child of the test above"]
     fn child_may_lock_nothing() {
         use crate::{Cipher, SealedValue, StreamKey, StreamWriter};

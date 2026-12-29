@@ -195,8 +195,11 @@ mod aarch64 {
 }
 
 #[cfg(all(test, not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
-#[allow(clippy::arithmetic_side_effects)]
+#[allow(clippy::arithmetic_side_effects, clippy::unwrap_used)]
 mod tests {
+    use crate::stack::{tests::LEAVE_REGISTERS, LockedStack};
+    use std::cell::RefCell;
+
     /// The vector registers, 64 bytes for each, then the general ones.
     #[repr(C, align(64))]
     struct Registers {
@@ -204,19 +207,28 @@ mod tests {
         general: [[u8; 8]; 18],
     }
 
-    const PATTERN: [u8; 64] = [0xd7; 64];
+    impl Registers {
+        fn empty() -> Self {
+            Self {
+                vector: [[0; 64]; 32],
+                general: [[0; 8]; 18],
+            }
+        }
+    }
+
+    const PATTERN: u8 = 0xd7;
+    /// What work on a locked stack leaves in the registers. It differs from
+    /// the other, so that a register the caller gets back is no finding.
+    const INSIDE: u8 = 0xb9;
 
     /// How many bytes of the pattern are in the registers after `between`,
     /// which starts with it in all of them. Leaves out those that a function
     /// has to restore: they have the pattern again, as they should.
     fn left_after(between: Between) -> usize {
-        let mut after = Registers {
-            vector: [[0; 64]; 32],
-            general: [[0; 8]; 18],
-        };
+        let mut after = Registers::empty();
         // SAFETY: `between` runs on this processor.
-        unsafe { fill_call_store(between, &mut after) };
-        let count = |bytes: &[u8]| bytes.iter().filter(|b| **b == PATTERN[0]).count();
+        unsafe { fill_call_store(&[PATTERN; 64], between, &mut after) };
+        let count = |bytes: &[u8]| bytes.iter().filter(|b| **b == PATTERN).count();
         let vector = after.vector.iter().enumerate().map(|(i, register)| {
             let restored = if cfg!(target_arch = "aarch64") && (8..16).contains(&i) {
                 8
@@ -257,7 +269,7 @@ mod tests {
     ///
     /// The processor must have the registers that `between` zeros.
     #[cfg(target_arch = "x86_64")]
-    unsafe fn fill_call_store(between: Between, after: &mut Registers) {
+    unsafe fn fill_call_store(pattern: &[u8; 64], between: Between, after: &mut Registers) {
         macro_rules! run {
             ($kind:literal, $($i:literal)*) => {
                 // SAFETY: r12 and r13 are put back, and all else that
@@ -276,7 +288,7 @@ mod tests {
                         "mov [r12 + 2096], r9", "mov [r12 + 2104], r10", "mov [r12 + 2112], r11",
                         $(concat!("vmovups [r12 + 64 * ", $i, "], ", $kind, $i),)*
                         "pop r13", "pop r12",
-                        in("rdi") PATTERN.as_ptr(),
+                        in("rdi") pattern.as_ptr(),
                         in("rsi") std::ptr::from_mut(after),
                         in("rdx") between,
                         clobber_abi("sysv64"),
@@ -298,7 +310,7 @@ mod tests {
     ///
     /// The processor must have the registers that `between` zeros.
     #[cfg(target_arch = "aarch64")]
-    unsafe fn fill_call_store(between: Between, after: &mut Registers) {
+    unsafe fn fill_call_store(pattern: &[u8; 64], between: Between, after: &mut Registers) {
         macro_rules! run {
             ($($v:literal)*; $($x:literal)*) => {
                 // SAFETY: as above, with x19 and x20 put back.
@@ -313,7 +325,7 @@ mod tests {
                         "str x17, [x19, #(2048 + 8 * 17)]",
                         $(concat!("str q", $v, ", [x19, #(64 * ", $v, ")]"),)*
                         "ldp x19, x20, [sp], #16",
-                        in("x0") PATTERN.as_ptr(),
+                        in("x0") pattern.as_ptr(),
                         in("x1") std::ptr::from_mut(after),
                         in("x2") between,
                         clobber_abi("C"),
@@ -348,5 +360,53 @@ mod tests {
         }
         #[cfg(target_arch = "aarch64")]
         assert_eq!(left_after(super::aarch64::clear), 0);
+    }
+    /// A whole call on a locked stack, as every operation makes, which ends
+    /// its work with the pattern in the registers.
+    fn call_on_locked_stack() {
+        let mut inside = Registers::empty();
+        let work = || {
+            // SAFETY: `nothing` needs no register.
+            unsafe { fill_call_store(&[INSIDE; 64], nothing, &mut inside) };
+            Ok(())
+        };
+        STACK.with_borrow_mut(|stack| stack.run(work).unwrap());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe extern "sysv64" fn a_call() {
+        call_on_locked_stack();
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe extern "C" fn a_call() {
+        call_on_locked_stack();
+    }
+
+    thread_local! {
+        static STACK: RefCell<LockedStack> = RefCell::new(LockedStack::new().unwrap());
+    }
+
+    /// This fails if a call on a locked stack leaves out the clearing, which
+    /// the test above does not notice.
+    #[test]
+    fn a_call_on_a_locked_stack_clears_the_registers() {
+        let left_by_a_call = || {
+            let mut after = Registers::empty();
+            // SAFETY: `a_call` needs no register.
+            unsafe { fill_call_store(&[PATTERN; 64], a_call, &mut after) };
+            let all = after
+                .vector
+                .iter()
+                .flatten()
+                .chain(after.general.iter().flatten());
+            all.filter(|b| **b == INSIDE).count()
+        };
+        LEAVE_REGISTERS.set(true);
+        let without = left_by_a_call();
+        LEAVE_REGISTERS.set(false);
+        let with = left_by_a_call();
+        println!("after a call: {without} bytes of the pattern without clearing, {with} with it");
+        assert!(without >= 16, "the test sees too little: {without}");
+        assert_eq!(with, 0);
     }
 }
