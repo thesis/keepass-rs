@@ -43,8 +43,15 @@ jobs:
         with:
           components: clippy
 
-      - name: run clippy
-        run: cargo clippy -p sealed-values --all-targets
+      # What a test shows holds for the processors that ran it.
+      - name: name the processor
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) lscpu ;;
+            macOS) sysctl machdep.cpu hw.optional ;;
+            Windows) powershell -c "(Get-CimInstance Win32_Processor).Name" ;;
+          esac
 
       # The tests print how much stack each operation uses, and what a scan
       # of memory found.
@@ -64,10 +71,13 @@ jobs:
         env:
           RUSTFLAGS: -D warnings -A deprecated -C target-cpu=native
         run: |
-          grep -m1 -E '^(model name|CPU part)' /proc/cpuinfo
-          grep -m1 -oE 'avx512f|sve' /proc/cpuinfo || true
           cargo test -p sealed-values --release -- --nocapture
           cargo run -p sealed-values --release --example trace
+
+      # Last, so that a new lint does not hide what the tests show.
+      - name: run clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p sealed-values --all-targets
 
   other-builds:
     name: Other builds

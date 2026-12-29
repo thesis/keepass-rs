@@ -525,7 +525,9 @@ fn fix_random_bytes(pid: i32) {
     let auxv = std::fs::read(format!("/proc/{pid}/auxv")).unwrap();
     let word = |b: &[u8]| u64::from_ne_bytes(b.try_into().unwrap());
     let at = auxv
-        .chunks_exact(16)
+        .as_chunks::<16>()
+        .0
+        .iter()
         .find(|e| word(&e[..8]) == libc::AT_RANDOM)
         .unwrap();
     let at = word(&at[8..]);
