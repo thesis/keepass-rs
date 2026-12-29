@@ -35,6 +35,8 @@ pub(crate) struct LockedStack(ShroudedBytes);
 
 impl LockedStack {
     pub(crate) fn new() -> Result<Self, Error> {
+        #[cfg(all(test, windows))]
+        tests::allow_more_locks();
         if !registers::CAN_CLEAR {
             return Err(shrouded::ShroudError::Unsupported("this processor's registers".into()).into());
         }
@@ -235,6 +237,18 @@ pub(crate) mod tests {
         pub(crate) static BEFORE_THE_END: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
     }
 
+    #[cfg(windows)]
+    static DEFAULT_QUOTA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Tests run at the same time, and so need more than a process has.
+    #[cfg(windows)]
+    pub(super) fn allow_more_locks() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        if !DEFAULT_QUOTA.load(std::sync::atomic::Ordering::SeqCst) {
+            ONCE.call_once(crate::memory_tests::system::allow_more_locks);
+        }
+    }
+
     pub(super) fn measure(memory: &[u8]) {
         let unused = memory.iter().take_while(|b| **b == PAINT).count();
         DEEPEST.set(DEEPEST.get().max(memory.len() - unused));
@@ -388,6 +402,38 @@ pub(crate) mod tests {
         println!("started");
         use_stack(SIZE);
         println!("went on");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_default_quota_is_enough_for_one_call_at_a_time() {
+        let out = child("stack::tests::child_has_the_default_quota");
+        println!("{}", String::from_utf8_lossy(&out.stdout));
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "a child of the test above"]
+    fn child_has_the_default_quota() {
+        use crate::{Cipher, SealedValue, StreamKey, StreamWriter};
+        DEFAULT_QUOTA.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let page = || ShroudedBytes::new_with_policy(4096, LOCKED, |_| {});
+        let pages: Vec<_> = std::iter::from_fn(|| page().ok()).collect();
+        println!("the default quota: {} pages of 4 kB", pages.len());
+        drop(pages);
+
+        let key = StreamKey::new(Cipher::ChaCha20, b"key").unwrap();
+        let file = SealedValue::from_file(&std::sync::Arc::new(key), 0, vec![1, 2, 3]);
+        file.reveal().unwrap();
+        let text = SealedValue::seal(b"text").unwrap();
+        text.reveal_text().unwrap();
+        assert!(!text.is_same(&SealedValue::seal(b"next").unwrap()).unwrap());
+        text.sha256(b"").unwrap();
+        let mut writer = StreamWriter::new(Cipher::ChaCha20).unwrap();
+        writer.append(&text).unwrap();
+        println!("each operation works in it");
     }
 
     #[test]

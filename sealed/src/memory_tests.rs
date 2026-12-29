@@ -36,6 +36,9 @@ struct Pieces {
     first: Vec<bool>,
 }
 
+/// As long as the scan's buffer.
+static ZEROS: [u8; 64 << 10] = [0; 64 << 10];
+
 const MASK: u64 = 0x9e37_79b9_7f4a_7c15;
 
 impl Pieces {
@@ -50,6 +53,10 @@ impl Pieces {
     }
 
     fn look(&self, memory: &[u8], found: &mut Vec<&'static str>) {
+        // Much of what a system reserves was never used.
+        if memory == &ZEROS[..memory.len()] {
+            return;
+        }
         for piece in memory.windows(PIECE) {
             if self.first[usize::from(u16::from_ne_bytes([piece[0], piece[1]]))] {
                 let masked = u64::from_ne_bytes(piece.try_into().unwrap()) ^ MASK;
@@ -78,7 +85,7 @@ impl Scanner {
         std::thread::spawn(move || {
             // The copy it searches is a secret too, and so is what the
             // search leaves on its stack.
-            let mut buffer = ShroudedBytes::new_with_policy(64 << 10, Policy::Strict, |_| {}).unwrap();
+            let mut buffer = ShroudedBytes::new_with_policy(ZEROS.len(), Policy::Strict, |_| {}).unwrap();
             let mut stack = LockedStack::new().unwrap();
             for answer in asked {
                 let mut found = Found::default();
@@ -128,10 +135,14 @@ fn scan(pieces: &Pieces, buffer: &mut ShroudedBytes, stack: &mut LockedStack, fo
             at = if next < region.end { next - OVERLAP } else { next };
         }
     }
-    // Another test may give memory back in between. More than a little is a
-    // fault in the scan.
+    // A little can go away in between. More is a fault in the scan.
+    println!(
+        "read {} kB of memory, could not read {} kB",
+        read >> 10,
+        missed >> 10
+    );
     assert!(
-        missed < read / 10,
+        missed < read / 100,
         "{missed} bytes could not be read, {read} could"
     );
     for found in [&mut found.ordinary, &mut found.locked] {
@@ -159,7 +170,6 @@ struct Secrets {
 }
 
 fn secrets() -> Secrets {
-    system::allow_more_locks();
     let new = |len| ShroudedBytes::new_with_policy(len, Policy::Strict, |_| {}).unwrap();
     let (mut inner, mut plain) = (new(64), new(VALUE));
     let mut sealed = vec![0u8; VALUE];
@@ -241,7 +251,7 @@ fn no_operation_leaves_a_secret_in_ordinary_memory() {
 }
 
 /// The scan finds what is there: a copy on the heap, and what an ordinary
-/// call leaves behind.
+/// call has on its stack while it runs.
 #[test]
 fn a_scan_finds_a_secret_in_ordinary_memory() {
     alone("child_finds_what_is_there");
@@ -296,15 +306,20 @@ fn child_finds_what_is_there() {
     drop(copy);
 
     let s = secrets();
-    on_the_ordinary_stack(&s.inner, &s.sealed);
-    let found = s.scanner.scan().ordinary;
-    println!("an ordinary call leaves {found:?}");
-    assert!(found.contains(&"stream key"), "{found:?}");
+    let mut inside = Found::default();
+    on_the_ordinary_stack(&s.inner, &s.sealed, || inside = s.scanner.scan());
+    println!("an ordinary call has {:?} in ordinary memory", inside.ordinary);
+    for what in ["stream key", "plaintext"] {
+        assert!(inside.ordinary.contains(&what), "no {what} in {inside:?}");
+    }
+    // What is left depends on the compiler.
+    println!("an ordinary call leaves {:?}", s.scanner.scan().ordinary);
 }
 
-/// The same work as a reveal, where most programs do it.
+/// The same work as a reveal, where most programs do it. `look` runs before
+/// it returns.
 #[inline(never)]
-fn on_the_ordinary_stack(inner: &ShroudedBytes, sealed: &[u8]) {
+fn on_the_ordinary_stack(inner: &ShroudedBytes, sealed: &[u8], look: impl FnOnce()) {
     let hash = Sha512::digest(inner.expose());
     let mut cipher = chacha20::ChaCha20::new_from_slices(&hash[..32], &hash[32..44]).unwrap();
     cipher.seek(AT);
@@ -312,14 +327,14 @@ fn on_the_ordinary_stack(inner: &ShroudedBytes, sealed: &[u8]) {
     plain.copy_from_slice(sealed);
     cipher.apply_keystream(&mut plain);
     black_box((&hash, &plain));
+    look();
+    black_box((&hash, &plain));
 }
 
 #[cfg(target_os = "linux")]
 mod system {
     use super::Region;
     use std::os::unix::fs::FileExt;
-
-    pub(super) fn allow_more_locks() {}
 
     pub(super) fn regions() -> Vec<Region> {
         let mut out: Vec<Region> = Vec::new();
@@ -359,11 +374,12 @@ mod system {
     use mach2::kern_return::KERN_SUCCESS;
     use mach2::traps::mach_task_self;
     use mach2::vm::{mach_vm_read_overwrite, mach_vm_region};
-    use mach2::vm_prot::VM_PROT_READ;
+    use mach2::vm_prot::{VM_PROT_READ, VM_PROT_WRITE};
     use mach2::vm_region::{vm_region_basic_info_64, VM_REGION_BASIC_INFO_64};
 
-    pub(super) fn allow_more_locks() {}
-
+    /// Leaves out memory that the program could not even make writable:
+    /// nothing can have put a secret there. That is the system's libraries,
+    /// which are gigabytes.
     pub(super) fn regions() -> Vec<Region> {
         let mut out = Vec::new();
         let mut at = 0;
@@ -387,7 +403,7 @@ mod system {
             if status != KERN_SUCCESS {
                 return out;
             }
-            if info.protection & VM_PROT_READ != 0 {
+            if info.protection & VM_PROT_READ != 0 && info.max_protection & VM_PROT_WRITE != 0 {
                 let (start, end) = (at as usize, (at + size) as usize);
                 // How often the program asked for the lock.
                 let locked = info.user_wired_count > 0;
@@ -416,7 +432,7 @@ mod system {
 }
 
 #[cfg(windows)]
-mod system {
+pub(crate) mod system {
     use super::Region;
     use std::mem::size_of;
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -432,8 +448,8 @@ mod system {
     const VALID: usize = 1;
     const LOCKED: usize = 1 << 22;
 
-    /// The scan needs more locked memory than a process has at first.
-    pub(super) fn allow_more_locks() {
+    /// The tests need more locked memory than a process has at first.
+    pub(crate) fn allow_more_locks() {
         // SAFETY: changes only how much memory this process may lock.
         let set = unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), 16 << 20, 64 << 20) };
         assert_ne!(set, 0);
