@@ -1,0 +1,49 @@
+[package]
+name = "sealed-values"
+description = "Secrets that stay encrypted in memory and are opened one at a time in locked memory"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+[dependencies]
+chacha20 = "0.10"
+salsa20 = "0.11"
+sha2 = "0.11"
+# 0.2.3 is the first release whose strict policy checks every protection.
+shrouded = "0.2.3"
+thiserror = "2"
+zeroize = "1.9"
+
+[target.'cfg(any(unix, windows))'.dependencies]
+# Runs a call on a stack the caller supplies. Without its default features
+# it makes no stacks and passes no panics on: this crate does both.
+corosensei = { version = "0.3.4", default-features = false }
+getrandom = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+mach2 = "0.6"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Memory",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Threading",
+] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"

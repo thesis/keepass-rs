@@ -23,6 +23,11 @@ include = [
   "LICENSE",
 ]
 
+# `sealed` is a crate of its own, which `keepass` does not use. A command
+# run here without `-p` or `--workspace` leaves it out.
+[workspace]
+members = ["sealed"]
+
 [features]
 utilities = ["anyhow", "clap", "rpassword", "serialization", "totp"]
 serialization = ["serde_json"]
