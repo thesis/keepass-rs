@@ -21,6 +21,8 @@ use shrouded::{Expose, ExposeMut, Policy, ShroudedBytes};
 
 use crate::stack::tests::{child, BEFORE_THE_END};
 use crate::stack::LockedStack;
+use crate::value::fill_random;
+use crate::value::tests::INPUTS;
 use crate::{Cipher, SealedValue, StreamKey, StreamWriter};
 
 /// Bytes at the start and end of a buffer that the next one has again, so
@@ -192,6 +194,69 @@ struct Region {
     about: String,
 }
 
+/// The four blocks of 16 bytes of each random input: that of the key for new
+/// values, then those of eight inner keys.
+const INPUT_BLOCKS: [[&str; 4]; 9] = [
+    [
+        "input 1, block 1",
+        "input 1, block 2",
+        "input 1, block 3",
+        "input 1, block 4",
+    ],
+    [
+        "input 2, block 1",
+        "input 2, block 2",
+        "input 2, block 3",
+        "input 2, block 4",
+    ],
+    [
+        "input 3, block 1",
+        "input 3, block 2",
+        "input 3, block 3",
+        "input 3, block 4",
+    ],
+    [
+        "input 4, block 1",
+        "input 4, block 2",
+        "input 4, block 3",
+        "input 4, block 4",
+    ],
+    [
+        "input 5, block 1",
+        "input 5, block 2",
+        "input 5, block 3",
+        "input 5, block 4",
+    ],
+    [
+        "input 6, block 1",
+        "input 6, block 2",
+        "input 6, block 3",
+        "input 6, block 4",
+    ],
+    [
+        "input 7, block 1",
+        "input 7, block 2",
+        "input 7, block 3",
+        "input 7, block 4",
+    ],
+    [
+        "input 8, block 1",
+        "input 8, block 2",
+        "input 8, block 3",
+        "input 8, block 4",
+    ],
+    [
+        "input 9, block 1",
+        "input 9, block 2",
+        "input 9, block 3",
+        "input 9, block 4",
+    ],
+];
+
+fn is_input(what: &str) -> bool {
+    INPUT_BLOCKS.iter().flatten().any(|name| *name == what)
+}
+
 const VALUE: usize = 40;
 /// Not at the start of a block, as few values are.
 const AT: u64 = 1000;
@@ -212,8 +277,10 @@ fn secrets() -> Secrets {
     LockedStack::new()
         .unwrap()
         .run(|| {
-            getrandom::fill(inner.expose_mut()).unwrap();
-            getrandom::fill(plain.expose_mut()).unwrap();
+            // As the crate makes keys. The system's generator may keep a
+            // part of what it gives, and that must not be a secret here.
+            fill_random(b"a test's inner key", inner.expose_mut())?;
+            fill_random(b"a test's plaintext", plain.expose_mut())?;
             let hash = Sha512::digest(inner.expose());
             let mut stream = [0u8; VALUE];
             let mut cipher = chacha20::ChaCha20::new_from_slices(&hash[..32], &hash[32..44]).unwrap();
@@ -320,8 +387,12 @@ fn child_checks_every_operation() {
         SealedValue::seal(s.plain.expose()).unwrap()
     });
     drop(new);
-    // The keys this crate makes itself. The system's random generator must
-    // keep no copy either.
+    // Random bytes are seldom text, so this ends with an error, after it
+    // has opened the value.
+    let _ = check("reveal_text", &s, &opening, || value.reveal_text());
+
+    // The keys this crate makes itself.
+    INPUTS.set(Some(Vec::new()));
     let own = StreamKey::of_new_values().unwrap();
     s.scanner.add(own.secret(), "key of new values");
     let writers: Vec<_> = (0..8)
@@ -336,11 +407,35 @@ fn child_checks_every_operation() {
         assert!(found.locked.contains(&what), "no {what} in {found:?}");
     }
     println!("new keys     nothing in ordinary memory");
-    drop((own, writers));
 
-    // Random bytes are seldom text, so this ends with an error, after it
-    // has opened the value.
-    let _ = check("reveal_text", &s, &opening, || value.reveal_text());
+    // The random bytes those were made from. The system's generator may
+    // keep a block of them, which is why they are not the keys. So this
+    // allows one block of an input in ordinary memory, and nothing else.
+    let inputs = INPUTS.take().unwrap();
+    assert_eq!(inputs.len(), INPUT_BLOCKS.len());
+    for (input, names) in inputs.iter().zip(&INPUT_BLOCKS) {
+        for (block, name) in names.iter().enumerate() {
+            // Each piece that starts in the block, so also those across the
+            // edge to the next one.
+            let end = (block * 16 + 16 + OVERLAP).min(64);
+            s.scanner.add(&input.expose()[block * 16..end], name);
+        }
+    }
+    let found = s.scanner.scan();
+    println!("their input  in ordinary memory: {:?}", found.ordinary);
+    for what in &found.ordinary {
+        assert!(is_input(what), "{what} is in ordinary memory");
+    }
+    for names in &INPUT_BLOCKS {
+        let kept = names.iter().filter(|name| found.ordinary.contains(name));
+        assert!(kept.count() <= 1, "more than a block of one input: {found:?}");
+        assert!(
+            found.locked.contains(&names[0]),
+            "it did not look for {}",
+            names[0]
+        );
+    }
+    drop((own, writers, inputs));
 
     drop((key, value, writer));
     let Secrets {
@@ -350,7 +445,9 @@ fn child_checks_every_operation() {
         ..
     } = s;
     drop((inner, plain));
-    assert_eq!(scanner.scan(), Found::default(), "after all is dropped");
+    let mut found = scanner.scan();
+    found.ordinary.retain(|what| !is_input(what));
+    assert_eq!(found, Found::default(), "after all is dropped");
 }
 
 #[test]

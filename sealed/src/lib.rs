@@ -45,6 +45,23 @@
 //!   is the caller's to wipe. [`SealedValue::reveal`] returns locked memory,
 //!   but code that reads it runs on the ordinary stack.
 //!
+//! # What the system's random generator keeps
+//!
+//! New keys need random bytes, and the generator may keep some of what it
+//! gives. On Windows it does: the last 16 bytes of each request stay in
+//! ordinary memory until a later one. SymCrypt, the library behind it, has
+//! them in `previousBlock` in `aesCtrDrbg.c`, for a check that FIPS 140-2
+//! asks for.
+//!
+//! So a key is never what the generator gave. This crate asks for 64 bytes,
+//! and the key is their SHA-512 hash, made on the locked stack. The 16 bytes
+//! leave 384 bits unknown, and tell nothing about the key. The inner key of a
+//! file with ChaCha20 is the whole hash, as long as the one KeePass makes.
+//!
+//! The generator's own state is in ordinary memory too, where it runs in the
+//! process. Someone who reads that at the right moment knows what it gives
+//! next. This crate cannot change that.
+//!
 //! # Ciphertext that someone changes
 //!
 //! There is no authentication: a value does not notice that its ciphertext
@@ -72,7 +89,7 @@
 //! | Linux, x86-64 and ARM64 | yes | waits: signals are blocked |
 //! | macOS, ARM64 | yes | waits: signals are blocked |
 //! | macOS, x86-64 | yes, but no test runs there | waits: signals are blocked |
-//! | Windows, x86-64 | yes | puts the registers on the locked stack |
+//! | Windows, x86-64 | yes, see [the random generator](#what-the-systems-random-generator-keeps) | puts the registers on the locked stack |
 //! | WebAssembly and all others | builds; each call returns an error | |
 //!
 //! Signals matter because a handler may run on an alternate stack, which is

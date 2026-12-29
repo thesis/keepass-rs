@@ -71,7 +71,7 @@ impl StreamKey {
     fn random() -> Result<Self, Error> {
         let mut secret = ShroudedArray::<44>::new_with_policy(LOCKED)?;
         let to = secret.expose_mut();
-        on_locked_stack(|| fill_random(to))?;
+        on_locked_stack(|| fill_random(b"sealed-values: key of new values", to))?;
         Ok(Self {
             secret,
             cipher: Cipher::ChaCha20,
@@ -138,14 +138,45 @@ fn copy(to: &mut [u8], from: &[u8]) {
     to.iter_mut().zip(from).for_each(|(to, from)| *to = *from);
 }
 
+/// The random bytes that a new key is made from. That is also the most a key
+/// can have.
 #[cfg(any(unix, windows))]
-fn fill_random(to: &mut [u8]) -> Result<(), Failed> {
-    getrandom::fill(to).map_err(|_| Failed::Random)
+const RANDOM_INPUT: usize = 64;
+
+/// Fills `to` with a new key. Runs on a locked stack. `use_of_it` differs
+/// for each kind of key.
+///
+/// The key is a hash of random bytes, not the bytes. The system's generator
+/// may keep a block of what it gave, in ordinary memory: Windows keeps the
+/// last 16 bytes. Then the other 48 are still unknown. That is 384 bits,
+/// more than the 256 of any cipher here, and a hash of them says nothing about
+/// itself to someone who has the block.
+#[cfg(any(unix, windows))]
+pub(crate) fn fill_random(use_of_it: &[u8], to: &mut [u8]) -> Result<(), Failed> {
+    let mut input = [0u8; RANDOM_INPUT];
+    if to.len() > input.len() {
+        return Err(Failed::Random);
+    }
+    let filled = getrandom::fill(&mut input).map_err(|_| Failed::Random);
+    #[cfg(test)]
+    tests::keep_input(&input);
+    if filled.is_ok() {
+        // The input has one length, so the two parts cannot be mixed up.
+        copy(
+            to,
+            &Sha512::new()
+                .chain_update(use_of_it)
+                .chain_update(input)
+                .finalize(),
+        );
+    }
+    input.zeroize();
+    filled
 }
 
 /// Not reached: there is no locked memory to fill either.
 #[cfg(not(any(unix, windows)))]
-fn fill_random(_: &mut [u8]) -> Result<(), Failed> {
+fn fill_random(_: &[u8], _: &mut [u8]) -> Result<(), Failed> {
     Err(Failed::Random)
 }
 
@@ -348,7 +379,7 @@ impl StreamWriter {
     pub fn new(cipher: Cipher) -> Result<Self, Error> {
         let mut inner_key = ShroudedBytes::new_with_policy(cipher.key_len(), LOCKED, |_| {})?;
         let to = inner_key.expose_mut();
-        on_locked_stack(|| fill_random(to))?;
+        on_locked_stack(|| fill_random(b"sealed-values: inner key of a file", to))?;
         let key = StreamKey::new(cipher, inner_key.expose())?;
         Ok(Self {
             inner_key,
@@ -385,8 +416,9 @@ impl StreamWriter {
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects
 )]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::collections::HashSet;
 
     const CIPHERS: [Cipher; 2] = [Cipher::ChaCha20, Cipher::Salsa20];
@@ -422,6 +454,54 @@ mod tests {
     } else {
         &[0, 1, 63, 64, 65, PIECE - 1, PIECE, PIECE + 1, 3 * PIECE + 7]
     };
+
+    thread_local! {
+        /// The random bytes this thread's keys were made from, if a test
+        /// asks for them.
+        pub(crate) static INPUTS: RefCell<Option<Vec<ShroudedBytes>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn keep_input(input: &[u8]) {
+        INPUTS.with_borrow_mut(|inputs| {
+            if let Some(inputs) = inputs {
+                let copied = ShroudedBytes::new_with_policy(input.len(), LOCKED, |to| copy(to, input));
+                inputs.push(copied.unwrap());
+            }
+        });
+    }
+
+    #[test]
+    fn a_new_key_is_a_hash_of_random_bytes() {
+        INPUTS.set(Some(Vec::new()));
+        let key = StreamKey::random().unwrap();
+        // The lengths that KeePass writes.
+        let chacha = StreamWriter::new(Cipher::ChaCha20).unwrap();
+        let salsa = StreamWriter::new(Cipher::Salsa20).unwrap();
+        assert_eq!(chacha.inner_key().expose().len(), 64);
+        assert_eq!(salsa.inner_key().expose().len(), 32);
+
+        let inputs = INPUTS.take().unwrap();
+        let made: [(&[u8], &str); 3] = [
+            (key.secret.expose(), "sealed-values: key of new values"),
+            (chacha.inner_key().expose(), "sealed-values: inner key of a file"),
+            (salsa.inner_key().expose(), "sealed-values: inner key of a file"),
+        ];
+        assert_eq!(inputs.len(), made.len());
+        for (input, (key, use_of_it)) in inputs.iter().zip(made) {
+            assert_eq!(input.expose().len(), 64);
+            let hash = Sha512::digest([use_of_it.as_bytes(), input.expose()].concat());
+            assert_eq!(key, &hash[..key.len()]);
+        }
+        assert_ne!(inputs[0].expose(), inputs[1].expose());
+        assert_ne!(inputs[1].expose(), inputs[2].expose());
+    }
+
+    #[test]
+    fn a_key_is_never_longer_than_its_input() {
+        let mut to = [0u8; RANDOM_INPUT + 1];
+        assert!(fill_random(b"", &mut to).is_err());
+        assert_eq!(to, [0; RANDOM_INPUT + 1]);
+    }
 
     #[test]
     fn a_sealed_value_opens_at_every_length() {
