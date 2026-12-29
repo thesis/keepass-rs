@@ -1,0 +1,119 @@
+---
+name: Sealed values
+
+# The `sealed` crate makes promises about memory that depend on the
+# processor and the system, so its tests run on each one it supports.
+on:
+  pull_request:
+    paths:
+      - sealed/**
+      - .github/workflows/sealed-values.yml
+
+permissions:
+  contents: read
+
+env:
+  # Replaces the flags in .cargo/config.toml, so this builds for any
+  # processor, as a release does. One step below builds for this one alone.
+  RUSTFLAGS: -D warnings -A deprecated
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      # What one system shows is worth having when another fails.
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-latest
+          - windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: run clippy
+        run: cargo clippy -p sealed-values --all-targets
+
+      # The tests print how much stack each operation uses, and what a scan
+      # of memory found.
+      - name: run the tests without optimization
+        run: cargo test -p sealed-values -- --nocapture
+
+      - name: run the tests with optimization
+        run: cargo test -p sealed-values --release -- --nocapture
+
+      - name: look at memory after every instruction
+        if: runner.os == 'Linux'
+        run: cargo run -p sealed-values --release --example trace
+
+      # Another processor, other instructions: AVX-512 where there is any.
+      - name: do both again in a build for this processor
+        if: runner.os == 'Linux'
+        env:
+          RUSTFLAGS: -D warnings -A deprecated -C target-cpu=native
+        run: |
+          grep -m1 -E '^(model name|CPU part)' /proc/cpuinfo
+          grep -m1 -oE 'avx512f|sve' /proc/cpuinfo || true
+          cargo test -p sealed-values --release -- --nocapture
+          cargo run -p sealed-values --release --example trace
+
+  other-builds:
+    name: Other builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+          targets: wasm32-unknown-unknown
+
+      - name: check the format
+        run: cargo fmt -p sealed-values --check
+
+      - name: build for WebAssembly
+        run: cargo check -p sealed-values --target wasm32-unknown-unknown
+
+      - name: build the documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc -p sealed-values --no-deps --document-private-items
+
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - name: build with the oldest Rust it supports
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+        run: |
+          rm -f Cargo.lock
+          cargo +1.89.0 check -p sealed-values
+
+  miri:
+    name: Miri
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+
+      # Miri runs no assembly, so it checks all but the switch of stacks and
+      # the clearing of registers.
+      - name: run the tests in Miri
+        run: cargo miri test -p sealed-values --lib
