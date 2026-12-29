@@ -198,7 +198,7 @@ mod aarch64 {
 #[allow(clippy::arithmetic_side_effects, clippy::unwrap_used)]
 mod tests {
     use crate::stack::{tests::LEAVE_REGISTERS, LockedStack};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     /// The vector registers, 64 bytes for each, then the general ones.
     #[repr(C, align(64))]
@@ -219,7 +219,11 @@ mod tests {
     const PATTERN: u8 = 0xd7;
     /// What work on a locked stack leaves in the registers. It differs from
     /// the other, so that a register the caller gets back is no finding.
-    const INSIDE: u8 = 0xb9;
+    ///
+    /// There are two, for one call each. An address in a register can have
+    /// the byte of one of them by chance. Only what the work left has both,
+    /// in the same place.
+    const INSIDE: [u8; 2] = [0xb9, 0x46];
 
     /// How many bytes of the pattern are in the registers after `between`,
     /// which starts with it in all of them. Leaves out those that a function
@@ -367,7 +371,7 @@ mod tests {
         let mut inside = Registers::empty();
         let work = || {
             // SAFETY: `nothing` needs no register.
-            unsafe { fill_call_store(&[INSIDE; 64], nothing, &mut inside) };
+            unsafe { fill_call_store(&[LEFT_INSIDE.get(); 64], nothing, &mut inside) };
             Ok(())
         };
         STACK.with_borrow_mut(|stack| stack.run(work).unwrap());
@@ -383,6 +387,7 @@ mod tests {
     }
 
     thread_local! {
+        static LEFT_INSIDE: Cell<u8> = const { Cell::new(0) };
         static STACK: RefCell<LockedStack> = RefCell::new(LockedStack::new().unwrap());
     }
 
@@ -391,15 +396,16 @@ mod tests {
     #[test]
     fn a_call_on_a_locked_stack_clears_the_registers() {
         let left_by_a_call = || {
-            let mut after = Registers::empty();
-            // SAFETY: `a_call` needs no register.
-            unsafe { fill_call_store(&[PATTERN; 64], a_call, &mut after) };
-            let all = after
-                .vector
-                .iter()
-                .flatten()
-                .chain(after.general.iter().flatten());
-            all.filter(|b| **b == INSIDE).count()
+            let [first, second] = INSIDE.map(|inside| {
+                LEFT_INSIDE.set(inside);
+                let mut after = Registers::empty();
+                // SAFETY: `a_call` needs no register.
+                unsafe { fill_call_store(&[PATTERN; 64], a_call, &mut after) };
+                let general = after.general.as_flattened();
+                [after.vector.as_flattened(), general].concat()
+            });
+            let both = first.into_iter().zip(second);
+            both.filter(|(a, b)| [*a, *b] == INSIDE).count()
         };
         LEAVE_REGISTERS.set(true);
         let without = left_by_a_call();
