@@ -103,7 +103,7 @@ fn dump_kdbx4_inner(
     let mut outer_iv = vec![0; db.config.outer_cipher_config.get_iv_size()];
     getrandom::fill(&mut outer_iv)?;
 
-    let mut inner_random_stream_key = vec![0; db.config.inner_cipher_config.get_key_size()];
+    let mut inner_random_stream_key = Zeroizing::new(vec![0; db.config.inner_cipher_config.get_key_size()]);
     getrandom::fill(&mut inner_random_stream_key)?;
 
     // dump the outer header - need to buffer so that SHA256 can be computed
