@@ -38,6 +38,11 @@ fork-only  tests/cancel_open.rs           stops an open at every step
 131        src/crypt/ciphers.rs           decrypt in place a megabyte at a time; wipe the inner stream key's hashes
 66         src/format/hmac_block_stream.rs HMAC a block in pieces; refuse a short block header
 
+## Protected values
+
+fork-only  src/format/xml_db/deferred.rs  holds the decrypted values while serde reads the document
+fork-only  tests/no_plain_copies.rs       looks for protected values in the memory an open frees
+
 ## Header length checks
 
 fork-only  tests/malformed_headers.rs     truncated and mutated headers give errors
@@ -53,7 +58,7 @@ fork-only  tests/malformed_headers.rs     truncated and mutated headers give err
 21         src/db/types/meta.rs           jiff DateTime
 9          src/db/types/mod.rs            jiff DateTime
 71         src/db/types/times.rs          jiff DateTime in Times and its helpers
-80         src/format/xml_db/meta.rs      jiff DateTime; free text and custom data read as written
+95         src/format/xml_db/meta.rs      jiff DateTime; free text and custom data read as written; a protected attachment takes its deferred value
 15         src/format/xml_db/times.rs     jiff DateTime
 131        src/format/xml_db/timestamp.rs parse and format with jiff; refuse a Base64 timestamp under 8 bytes
 9          tests/merge_attachments.rs     jiff DateTime
@@ -82,10 +87,10 @@ fork-only  tests/resources/passwords.txt  the fixtures' passwords
 fork-only  tests/value_round_trips.rs     values that must read back as they were written
 15         src/db/types/custom_data.rs    docs: a binary value reads back as text; also jiff DateTime
 25         src/format/xml_db/custom_serde.rs cs_opt_text, which keeps text that is only spaces
-34         src/format/xml_db/entry.rs     keep whitespace and free text; also look a history version up by its entry's ID
-11         src/format/xml_db/group.rs     keep free text
-176        src/format/xml_db/mod.rs       tests of whitespace values; also parse through the cancellable reader, and history versions with other UUIDs
-154        src/format/xml_db/protected.rs mark values that are only whitespace; also consult the cancel check
+46         src/format/xml_db/entry.rs     keep whitespace and free text; also look a history version up by its entry's ID; a protected field takes its deferred value
+17         src/format/xml_db/group.rs     keep free text; pass the deferred values on to the entries
+193        src/format/xml_db/mod.rs       tests of whitespace values; also parse through the cancellable reader, and history versions with other UUIDs; deferred values
+162        src/format/xml_db/protected.rs mark values that are only whitespace; also consult the cancel check; put a token in place of each protected value
 141        tests/cross_tool.rs            whitespace to and from keepassxc-cli; also passwords read from the file
 
 ## Fork documentation and upstream tracking

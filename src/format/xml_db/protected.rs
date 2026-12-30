@@ -11,17 +11,17 @@ use zeroize::Zeroizing;
 use crate::{
     cancel::{Cancel, CHUNK},
     crypt::ciphers::Cipher,
-    format::xml_db::{entry::UnprotectError, ParseXmlError},
+    format::xml_db::{deferred::ProtectedValues, entry::UnprotectError, ParseXmlError},
 };
 
 /// The attribute [`unprotect_xml`] puts on a `<String>`'s `<Value>` whose text it has replaced by
 /// that text in base64.
 pub(crate) const WHITESPACE_BASE64: &str = "WhitespaceBase64";
 
-/// Decrypt the content of every element marked `Protected="True"`, leaving the base64-encoded
-/// plaintext in its place, and replace the text of every other `<String>`'s `<Value>` that is
-/// only whitespace by that text in base64, marked with [`WHITESPACE_BASE64`]. Everything else is
-/// copied as it is.
+/// Decrypt the content of every element marked `Protected="True"`. Returns a copy of the document
+/// with a token in place of each value, and the values the tokens stand for. In the copy, the text
+/// of every other `<String>`'s `<Value>` that is only whitespace is in base64, marked with
+/// [`WHITESPACE_BASE64`].
 ///
 /// All protected values are encrypted with one key stream, in the order they have in the document.
 /// Deserializing loses that order: an entry's fields are collected into one list, whether they come
@@ -36,12 +36,11 @@ pub(crate) fn unprotect_xml(
     xml: &[u8],
     inner_decryptor: &mut dyn Cipher,
     cancel: &Cancel<'_>,
-) -> Result<Zeroizing<Vec<u8>>, ParseXmlError> {
+) -> Result<(Zeroizing<Vec<u8>>, ProtectedValues), ParseXmlError> {
     // The reader skips a byte order mark without counting it in its positions.
     let xml = xml.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(xml);
 
-    let mut unprotected = Zeroizing::new(Vec::with_capacity(xml.len()));
-    let mut copied = 0;
+    let mut values = ProtectedValues::new().map_err(UnprotectError::from)?;
 
     let mut reader = Reader::from_reader(xml);
     let mut version = XmlVersion::Implicit1_0;
@@ -66,17 +65,14 @@ pub(crate) fn unprotect_xml(
                 let (start, end) = (content.start as usize, content.end as usize);
 
                 #[allow(clippy::indexing_slicing)] // the reader's positions are within the document
-                let (before, value) = (&xml[copied..start], &xml[start..end]);
+                let value = &xml[start..end];
 
                 let value = base64_engine::STANDARD
                     .decode(value.trim_ascii())
                     .map_err(UnprotectError::from)?;
                 let value = Zeroizing::new(inner_decryptor.decrypt(&value).map_err(UnprotectError::from)?);
-                let value = Zeroizing::new(base64_engine::STANDARD.encode(&*value));
 
-                extend_zeroized(&mut unprotected, before);
-                extend_zeroized(&mut unprotected, value.as_bytes());
-                copied = end;
+                values.defer(&element, start..end, value);
             }
             Event::Start(element) if in_string && element.name().as_ref() == "Value" => {
                 if element
@@ -94,21 +90,26 @@ pub(crate) fn unprotect_xml(
                 match read_value_text(&mut reader, version)? {
                     ValueText::Blank { text, end } => {
                         // The start tag ends in `>`: put the attribute before it.
-                        let before_close = tag_end.saturating_sub(1);
-                        #[allow(clippy::indexing_slicing)] // the reader's positions are within the document
-                        extend_zeroized(&mut unprotected, &xml[copied..before_close]);
-                        extend_zeroized(
-                            &mut unprotected,
-                            format!(" {WHITESPACE_BASE64}=\"True\">").as_bytes(),
+                        let replacement = format!(
+                            " {WHITESPACE_BASE64}=\"True\">{}",
+                            base64_engine::STANDARD.encode(text)
                         );
-                        extend_zeroized(&mut unprotected, base64_engine::STANDARD.encode(text).as_bytes());
-                        copied = end;
+                        values.replace(tag_end.saturating_sub(1)..end, replacement);
                     }
-                    ValueText::Other { next } => pending = next,
+                    ValueText::Other { next } => {
+                        values.enter(&element);
+                        pending = next;
+                    }
                 }
             }
-            Event::Start(element) if element.name().as_ref() == "String" => in_string = true,
-            Event::End(element) if element.name().as_ref() == "String" => in_string = false,
+            Event::Start(element) => {
+                in_string |= element.name().as_ref() == "String";
+                values.enter(&element);
+            }
+            Event::End(element) => {
+                in_string &= element.name().as_ref() != "String";
+                values.leave();
+            }
             Event::Decl(decl) => {
                 version = decl.xml_version().map_err(quick_xml::DeError::from)?;
             }
@@ -117,10 +118,11 @@ pub(crate) fn unprotect_xml(
         }
     }
 
-    #[allow(clippy::indexing_slicing)] // the reader's positions are within the document
-    extend_zeroized(&mut unprotected, &xml[copied..]);
+    let document = values
+        .document(xml, cancel)
+        .map_err(|_| ParseXmlError::Cancelled)?;
 
-    Ok(unprotected)
+    Ok((document, values))
 }
 
 /// What [`read_value_text`] found in an element.
@@ -163,21 +165,6 @@ fn read_value_text<'a>(
         }
         text.push_str(&piece);
     }
-}
-
-/// Appends `bytes` to `buffer`. A full buffer moves to a larger one and the old one is zeroed, so
-/// no copy of a decrypted value stays behind in freed memory.
-fn extend_zeroized(buffer: &mut Zeroizing<Vec<u8>>, bytes: &[u8]) {
-    let needed = buffer.len().saturating_add(bytes.len());
-    if needed > buffer.capacity() {
-        let mut larger = Zeroizing::new(Vec::with_capacity(
-            needed.max(buffer.capacity().saturating_mul(2)),
-        ));
-        larger.extend_from_slice(buffer);
-        // The old buffer moves into `larger`, which zeroes it when it drops.
-        std::mem::swap(buffer, &mut larger);
-    }
-    buffer.extend_from_slice(bytes);
 }
 
 /// Whether an element has the attribute `Protected="True"`, read as `cs_bool` does.

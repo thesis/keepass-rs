@@ -6,6 +6,7 @@
 //! See <https://keepass.info/help/download/KDBX_XML.xsd> for an XML schema.
 
 pub mod custom_serde;
+mod deferred;
 pub mod entry;
 pub mod group;
 pub mod meta;
@@ -36,9 +37,10 @@ pub fn parse_xml(
     header_attachments: &[Value<Vec<u8>>],
     inner_decryptor: &mut dyn Cipher,
 ) -> Result<crate::db::Database, ParseXmlError> {
-    let data = protected::unprotect_xml(data, inner_decryptor, &crate::cancel::Cancel::never())?;
-    let kdbx: KeePassFile = quick_xml::de::from_reader(data.as_slice())?;
-    kdbx.xml_to_db(header_attachments.to_vec())
+    let (data, mut protected) =
+        protected::unprotect_xml(data, inner_decryptor, &crate::cancel::Cancel::never())?;
+    let kdbx: KeePassFile = protected.deserialize(data.as_slice())?;
+    kdbx.xml_to_db(header_attachments.to_vec(), &mut protected)
 }
 
 /// [`parse_xml`], consulting `cancel` before each
@@ -53,10 +55,10 @@ pub(crate) fn parse_xml_cancellable(
     inner_decryptor: &mut dyn Cipher,
     cancel: &crate::cancel::Cancel<'_>,
 ) -> Result<crate::db::Database, ParseXmlError> {
-    let data = protected::unprotect_xml(data, inner_decryptor, cancel)?;
+    let (data, mut protected) = protected::unprotect_xml(data, inner_decryptor, cancel)?;
     let reader = crate::cancel::CancellableSlice::new(&data, cancel);
-    let kdbx: KeePassFile = quick_xml::de::from_reader(reader)?;
-    kdbx.xml_to_db(header_attachments)
+    let kdbx: KeePassFile = protected.deserialize(reader)?;
+    kdbx.xml_to_db(header_attachments, &mut protected)
 }
 
 /// Errors that can occur during parsing of the inner XML database of a KDBX file
@@ -123,11 +125,12 @@ struct KeePassFile {
 }
 
 impl KeePassFile {
-    /// Convert from XML representation, with its protected values already decrypted, to database
-    /// representation.
+    /// Convert from XML representation, which has a token for each of the `protected` values, to
+    /// database representation.
     fn xml_to_db(
         mut self,
         header_attachments: Vec<Value<Vec<u8>>>,
+        protected: &mut deferred::ProtectedValues,
     ) -> Result<crate::db::Database, ParseXmlError> {
         let mut db = crate::db::Database::new_with_root_id(GroupId::from_uuid(self.root.group.uuid.0));
 
@@ -152,7 +155,7 @@ impl KeePassFile {
                 if attachments.contains_key(&id) {
                     return Err(ParseXmlError::DuplicateAttachmentId(binary.id));
                 }
-                let data = binary.xml_to_db()?;
+                let data = binary.xml_to_db(protected)?;
 
                 attachments.insert(
                     id,
@@ -196,7 +199,7 @@ impl KeePassFile {
 
         self.root
             .group
-            .xml_to_db_handle(db.root_mut(), &attachments, &custom_icons)?;
+            .xml_to_db_handle(db.root_mut(), &attachments, &custom_icons, protected)?;
 
         db.attachments = attachments;
         db.custom_icons = custom_icons;
