@@ -157,7 +157,7 @@ impl ReadLocked for std::io::StdinLock<'_> {
 fn stop() {
     // SAFETY: a trap that the parent catches and steps over.
     unsafe {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         std::arch::asm!("int3");
         #[cfg(target_arch = "aarch64")]
         std::arch::asm!("brk #0");
@@ -523,7 +523,13 @@ fn parent(operation: &str) -> bool {
     }
 }
 
-fn ptrace(request: libc::c_uint, pid: i32, data: usize) {
+/// The C libraries do not agree on its type.
+#[cfg(target_env = "musl")]
+type Request = libc::c_int;
+#[cfg(not(target_env = "musl"))]
+type Request = libc::c_uint;
+
+fn ptrace(request: Request, pid: i32, data: usize) {
     // SAFETY: requests that take no pointer.
     let r = unsafe { libc::ptrace(request, pid, 0, data) };
     assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
@@ -531,24 +537,32 @@ fn ptrace(request: libc::c_uint, pid: i32, data: usize) {
 
 fn peek(pid: i32, at: u64) -> i64 {
     // SAFETY: reads a word of the child.
-    unsafe { libc::ptrace(libc::PTRACE_PEEKTEXT, pid, at, 0) }
+    unsafe { libc::ptrace(libc::PTRACE_PEEKTEXT, pid, at as usize, 0) as isize as i64 }
 }
 
 /// Gives the child the same random bytes in both runs. The C library makes
 /// its stack canary from them, and writes that to every stack.
 fn fix_random_bytes(pid: i32) {
     let auxv = std::fs::read(format!("/proc/{pid}/auxv")).unwrap();
-    let word = |b: &[u8]| u64::from_ne_bytes(b.try_into().unwrap());
+    const WORD: usize = size_of::<usize>();
+    let word = |b: &[u8]| usize::from_ne_bytes(b.try_into().unwrap());
     let at = auxv
-        .as_chunks::<16>()
+        .as_chunks::<{ 2 * WORD }>()
         .0
         .iter()
-        .find(|e| word(&e[..8]) == libc::AT_RANDOM)
+        .find(|e| word(&e[..WORD]) == libc::AT_RANDOM as usize)
         .unwrap();
-    let at = word(&at[8..]);
-    for i in 0..2u64 {
+    let at = word(&at[WORD..]);
+    for i in 0..16 / WORD {
         // SAFETY: writes the child's 16 random bytes.
-        let r = unsafe { libc::ptrace(libc::PTRACE_POKEDATA, pid, at + i * 8, 0x1122_3344_5566_7700u64) };
+        let r = unsafe {
+            libc::ptrace(
+                libc::PTRACE_POKEDATA,
+                pid,
+                at + i * WORD,
+                0x1122_3344_5566_7700u64 as usize,
+            )
+        };
         assert_eq!(r, 0);
     }
 }
@@ -568,7 +582,7 @@ mod processor {
     }
 
     const NT_PRSTATUS: libc::c_int = 1;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     const VECTOR: libc::c_int = 0x202; // NT_X86_XSTATE
     #[cfg(target_arch = "aarch64")]
     const VECTOR: libc::c_int = 2; // NT_PRFPREG
@@ -587,21 +601,30 @@ mod processor {
     const POINTER: usize = 16 * 8;
     #[cfg(target_arch = "aarch64")]
     const POINTER: usize = 32 * 8;
+    #[cfg(target_arch = "x86")]
+    const POINTER: usize = 12 * 4;
 
     pub(super) fn next_instruction(pid: i32) -> u64 {
         let mut out = [0u8; 512];
         get(pid, NT_PRSTATUS, &mut out);
-        u64::from_ne_bytes(out[POINTER..POINTER + 8].try_into().unwrap())
+        let pointer = &out[POINTER..POINTER + size_of::<usize>()];
+        usize::from_ne_bytes(pointer.try_into().unwrap()) as u64
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     mod codes {
         pub(in super::super) fn is_trap(code: i64) -> bool {
             code & 0xff == 0xcc
         }
 
         pub(in super::super) fn is_system_call(code: i64) -> bool {
-            code & 0xffff == 0x050f
+            // `syscall`; in 32-bit code `int 0x80` and `sysenter`.
+            let codes: &[i64] = if cfg!(target_arch = "x86_64") {
+                &[0x050f]
+            } else {
+                &[0x80cd, 0x340f]
+            };
+            codes.contains(&(code & 0xffff))
         }
 
         /// The pointer is past the trap already.

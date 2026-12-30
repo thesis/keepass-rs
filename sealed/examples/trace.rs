@@ -18,7 +18,10 @@
 //! It ends with an error if any of that fails. It also does if one of the
 //! two controls, which do the same work in ordinary memory, shows nothing.
 #![cfg_attr(
-    not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86")
+    )),
     allow(unused)
 )]
 #![allow(
@@ -28,16 +31,25 @@
     clippy::arithmetic_side_effects
 )]
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86")
+))]
 #[path = "trace/linux.rs"]
 mod linux;
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86")
+))]
 fn main() {
     linux::main()
 }
 
-#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86")
+)))]
 fn main() {
     panic!("there is no tracer for this system");
 }
