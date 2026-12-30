@@ -37,8 +37,6 @@ fork-only  tests/cancel_open.rs           stops an open at every step
 72         src/compression.rs             gunzip a megabyte at a time into a zeroizing buffer
 86         src/crypt/ciphers.rs           decrypt in place a megabyte at a time
 66         src/format/hmac_block_stream.rs  HMAC a block in pieces; refuse a short block header
-82         src/format/xml_db/mod.rs       parse through the cancellable reader; history versions with other UUIDs
-14         src/format/xml_db/protected.rs   consult the cancel check while decrypting protected values
 
 ## Header length checks
 
@@ -47,17 +45,15 @@ fork-only  tests/malformed_headers.rs     truncated and mutated headers give err
 39         src/format/kdbx3.rs            refuse short header fields; KDF parameters without a key
 13         src/format/mod.rs              get_slice, a bounds-checked slice that cannot overflow
 30         src/format/variant_dictionary.rs  refuse short values
-14         src/format/xml_db/entry.rs     look a history version up by its entry's ID
 
 ## Timestamps in jiff
 
 25         src/db/merge.rs                jiff DateTime in the merge code
-9          src/db/types/custom_data.rs    jiff DateTime
 9          src/db/types/icon.rs           jiff DateTime
 21         src/db/types/meta.rs           jiff DateTime
 9          src/db/types/mod.rs            jiff DateTime
 71         src/db/types/times.rs          jiff DateTime in Times and its helpers
-45         src/format/xml_db/meta.rs      jiff DateTime
+80         src/format/xml_db/meta.rs      jiff DateTime; free text and custom data read as written
 15         src/format/xml_db/times.rs     jiff DateTime
 131        src/format/xml_db/timestamp.rs   parse and format with jiff; refuse a Base64 timestamp under 8 bytes
 9          tests/merge_attachments.rs     jiff DateTime
@@ -71,10 +67,9 @@ fork-only  tests/resources/passwords.txt  the fixtures' passwords
 17         src/key/mod.rs                 unit tests read their passwords
 14         tests/broken_files.rs          passwords read from the file
 68         tests/common/mod.rs            the password reader and random test passwords; jiff
-11         tests/cross_tool.rs            passwords read from the file
 11         tests/empty_fields_preservation.rs  passwords read from the file
 25         tests/entry_tests.rs           passwords read from the file; jiff
-124        tests/file_read_tests.rs       passwords read from the file; tests for get_kdf_config
+173        tests/file_read_tests.rs       passwords read from the file; tests for get_kdf_config and custom data
 30         tests/kdbx41_features.rs       passwords read from the file; jiff
 22         tests/keepassxc_writer_compat_tests.rs  passwords read from the file
 10         tests/large_database_roundtrip_tests.rs  passwords read from the file
@@ -84,7 +79,14 @@ fork-only  tests/resources/passwords.txt  the fixtures' passwords
 
 ## Value round trips
 
-fork-only  tests/value_round_trips.rs     two values that do not read back as written
+fork-only  tests/value_round_trips.rs     values that must read back as they were written
+15         src/db/types/custom_data.rs    docs: a binary value reads back as text; also jiff DateTime
+25         src/format/xml_db/custom_serde.rs  cs_opt_text, which keeps text that is only spaces
+34         src/format/xml_db/entry.rs     keep whitespace and free text; also look a history version up by its entry's ID
+11         src/format/xml_db/group.rs     keep free text
+176        src/format/xml_db/mod.rs       tests of whitespace values; also parse through the cancellable reader, and history versions with other UUIDs
+154        src/format/xml_db/protected.rs mark values that are only whitespace; also consult the cancel check
+141        tests/cross_tool.rs            whitespace to and from keepassxc-cli; also passwords read from the file
 
 ## Fork documentation and upstream tracking
 
