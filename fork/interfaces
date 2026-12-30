@@ -96,3 +96,4 @@ fork-only  fork/interfaces                this list
 fork-only  fork/check-interfaces.sh       the check that enforces this list
 fork-only  fork/check-interfaces-test.sh  tests for the check
 fork-only  .github/workflows/fork-interfaces.yml runs the check and its tests
+fork-only  .github/workflows/upstream-merge.yml tries a merge of upstream every week
