@@ -46,7 +46,7 @@ pub(crate) struct ProtectedValues {
     token_prefix: String,
     /// The elements around the place in the document that the decryption has reached.
     open_elements: Vec<Element>,
-    /// What to write in place of each protected value, by where the value is, in document order.
+    /// What to write in place of parts of the document, by where each part is, in document order.
     replacements: Vec<(Range<usize>, String)>,
     values: Vec<Option<Zeroizing<Vec<u8>>>>,
     plain: PlainTexts,
@@ -105,6 +105,13 @@ impl ProtectedValues {
             }
         };
         self.replacements.push((content, replacement));
+    }
+
+    /// Write `text` in place of what is at `at` in the document. The text goes into the document as it
+    /// is, so it must not be a protected value. Call this in document order, as with
+    /// [`defer`](Self::defer).
+    pub(crate) fn replace(&mut self, at: Range<usize>, text: String) {
+        self.replacements.push((at, text));
     }
 
     /// Copy the document, with the tokens in place of the values. `cancel` is consulted before each
@@ -315,10 +322,10 @@ mod tests {
         for config in &CIPHERS {
             let db = parse(&encrypt(&xml, config), config).unwrap();
             assert_eq!(db.meta.generator, Some(base64("generator")));
-            match &db.meta.custom_data["k"].value {
-                Some(CustomDataValue::Binary(data)) => assert_eq!(data, b"custom"),
-                other => panic!("{:?}", other),
-            }
+            assert_eq!(
+                db.meta.custom_data["k"].value,
+                Some(CustomDataValue::String(base64("custom")))
+            );
             let attachment = |id| &db.attachments[&crate::db::AttachmentId::new(id)].data;
             assert!(attachment(0).is_protected());
             assert_eq!(attachment(0).get(), b"attachment");
@@ -516,6 +523,50 @@ mod tests {
             let (document, _) = unprotect_xml(xml.as_bytes(), &mut *cipher(&config), &Cancel::never()).unwrap();
             assert_ne!(document.len(), xml.len());
             assert_eq!(document.capacity(), document.len());
+        }
+    }
+
+    /// Both rewrites of the document, in one entry: a token for a protected value, and base64 for
+    /// one that is only whitespace.
+    #[test]
+    fn whitespace_and_protected_values_share_a_document() {
+        let xml = document(
+            "",
+            r#"<String><Key>A</Key><Value Protected="True">{{first}}</Value></String>
+            <String><Key>Blank</Key><Value> &#10;</Value></String>
+            <String><Key>B</Key><Value Protected="True">{{second}}</Value></String>
+            <String><Key>Empty</Key><Value></Value></String>
+            <String><Key>Tab</Key><Value Protected="False">&#9;</Value></String>
+            <String><Key>Open</Key><Value> text</Value></String>
+            <String><Key>C</Key><Value Protected="True">{{ }}</Value></String>"#,
+        );
+        for config in &CIPHERS {
+            let xml = encrypt(&xml, config);
+            let (document, values) =
+                unprotect_xml(xml.as_bytes(), &mut *cipher(config), &Cancel::never()).unwrap();
+            assert_eq!(document.capacity(), document.len());
+            assert_eq!(values.values.len(), 3);
+            assert!(values.open_elements.is_empty());
+
+            let db = parse(&xml, config).unwrap();
+            let entry = only_entry(&db);
+            for (key, value) in [
+                ("A", "first"),
+                ("Blank", " \n"),
+                ("B", "second"),
+                ("Empty", ""),
+                ("Tab", "\t"),
+                ("Open", " text"),
+                ("C", " "),
+            ] {
+                assert_eq!(entry.get(key), Some(value), "{}", key);
+                assert_eq!(
+                    entry.fields[key].is_protected(),
+                    ["A", "B", "C"].contains(&key),
+                    "{}",
+                    key
+                );
+            }
         }
     }
 

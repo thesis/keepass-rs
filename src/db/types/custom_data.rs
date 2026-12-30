@@ -13,12 +13,16 @@ pub struct CustomDataItem {
 }
 
 /// Value of a [CustomDataItem]
+///
+/// A KDBX file stores every custom data value as text, so a value read from a file is always a
+/// [`CustomDataValue::String`].
 #[derive(Debug, PartialEq, Eq, Clone)]
 #[cfg_attr(feature = "serialization", derive(serde::Serialize))]
 pub enum CustomDataValue {
     /// String custom data value
     String(String),
 
-    /// Binary custom data value
+    /// Binary custom data value. It is saved as its base64 text and reads back as that text, in a
+    /// [`CustomDataValue::String`].
     Binary(Vec<u8>),
 }

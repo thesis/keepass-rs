@@ -13,7 +13,7 @@ use crate::{
     crypt::CryptographyError,
     db::{AttachmentId, Color, EntryId, EntryMut, GroupId},
     format::xml_db::{
-        custom_serde::{cs_bool, cs_opt_bool, cs_opt_fromstr, cs_opt_string},
+        custom_serde::{cs_bool, cs_opt_bool, cs_opt_fromstr, cs_opt_string, cs_opt_text},
         deferred::{into_string_lossy, ProtectedValues},
         meta::CustomData,
         tags::split_tags,
@@ -48,7 +48,7 @@ pub struct Entry {
     #[serde(
         default,
         rename = "OverrideURL",
-        with = "cs_opt_string",
+        with = "cs_opt_text",
         skip_serializing_if = "Option::is_none"
     )]
     pub override_url: Option<String>,
@@ -114,6 +114,9 @@ impl Entry {
                 };
 
                 crate::db::Value::protected(into_string_lossy(fval))
+            } else if field.value.whitespace_base64 {
+                let fval = base64_engine::STANDARD.decode(fval)?;
+                crate::db::Value::unprotected(String::from_utf8_lossy(&fval).to_string())
             } else {
                 crate::db::Value::unprotected(fval)
             };
@@ -182,11 +185,13 @@ impl Entry {
 
                 StringValue {
                     protected: true,
+                    whitespace_base64: false,
                     value: Some(encoded),
                 }
             } else {
                 StringValue {
                     protected: false,
+                    whitespace_base64: false,
                     value: Some(v.as_str().to_string()),
                 }
             };
@@ -276,10 +281,15 @@ pub struct StringValue {
     #[serde(default, rename = "@Protected", with = "cs_bool")]
     protected: bool,
 
+    /// Set by `protected::unprotect_xml` on a value whose text is only whitespace. The content is
+    /// then that text in base64. Never written to a file.
+    #[serde(default, rename = "@WhitespaceBase64", with = "cs_bool")]
+    whitespace_base64: bool,
+
     #[serde(
         default,
         rename = "$value",
-        with = "cs_opt_string",
+        with = "cs_opt_text",
         skip_serializing_if = "Option::is_none"
     )]
     value: Option<String>,
@@ -337,7 +347,7 @@ pub struct AutoType {
     #[serde(default, with = "cs_opt_fromstr", skip_serializing_if = "Option::is_none")]
     pub data_transfer_obfuscation: Option<usize>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_text", skip_serializing_if = "Option::is_none")]
     pub default_sequence: Option<String>,
 
     #[serde(rename = "Association", default)]
@@ -458,6 +468,7 @@ mod tests {
             key: "Username".to_string(),
             value: StringValue {
                 protected: false,
+                whitespace_base64: false,
                 value: Some("user123".to_string()),
             },
         };
@@ -472,6 +483,7 @@ mod tests {
             key: "Password".to_string(),
             value: StringValue {
                 protected: true,
+                whitespace_base64: false,
                 value: Some("cGFzc3dvcmQ=".to_string()),
             },
         };
