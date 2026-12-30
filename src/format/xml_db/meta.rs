@@ -8,7 +8,7 @@ use crate::{
     compression::Compression,
     db::Color,
     format::xml_db::{
-        custom_serde::{cs_base64, cs_opt_bool, cs_opt_fromstr, cs_opt_string},
+        custom_serde::{cs_base64, cs_opt_bool, cs_opt_fromstr, cs_opt_string, cs_opt_text},
         entry::UnprotectError,
         timestamp::Timestamp,
         UUID,
@@ -18,16 +18,16 @@ use crate::{
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Meta {
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_text", skip_serializing_if = "Option::is_none")]
     generator: Option<String>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_text", skip_serializing_if = "Option::is_none")]
     database_name: Option<String>,
 
     #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
     database_name_changed: Option<Timestamp>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_text", skip_serializing_if = "Option::is_none")]
     database_description: Option<String>,
 
     #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
@@ -35,7 +35,7 @@ pub struct Meta {
 
     #[serde(
         default,
-        with = "cs_opt_string",
+        with = "cs_opt_text",
         rename = "DefaultUserName",
         skip_serializing_if = "Option::is_none"
     )]
@@ -370,13 +370,11 @@ impl<'de> Deserialize<'de> for CustomDataValue {
     where
         D: serde::Deserializer<'de>,
     {
-        let s = String::deserialize(deserializer)?;
-
-        // Try to decode as base64, if it fails, treat it as a regular string
-        match base64_engine::STANDARD.decode(&s) {
-            Ok(v) => Ok(CustomDataValue::Binary(v)),
-            Err(_) => Ok(CustomDataValue::String(s)),
-        }
+        // A custom data value in the XML is always text: KeePass and KeePassXC store strings
+        // only, and the file has no marker for bytes. Decoding text that happens to be valid
+        // base64 would turn strings such as "true" or "abcd" into bytes, so every value reads
+        // as a string. A `Binary` value this crate wrote reads back as its base64 text.
+        Ok(CustomDataValue::String(String::deserialize(deserializer)?))
     }
 }
 
@@ -451,7 +449,7 @@ pub struct Icon {
     #[serde(rename = "UUID")]
     pub uuid: UUID,
 
-    #[serde(default, with = "cs_opt_string")]
+    #[serde(default, with = "cs_opt_text")]
     pub name: Option<String>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -550,8 +548,8 @@ mod tests {
         }
         assert_eq!(cd.items[1].key, "binary_key");
         match &cd.items[1].value {
-            CustomDataValue::Binary(b) => assert_eq!(b, &vec![1, 2, 3, 4, 5]),
-            _ => panic!("Expected binary value"),
+            CustomDataValue::String(s) => assert_eq!(s, "AQIDBAU="),
+            _ => panic!("Expected string value"),
         }
     }
 
@@ -899,8 +897,8 @@ mod tests {
         );
         assert_eq!(cd.items[1].key, "binary_key");
         match &cd.items[1].value {
-            CustomDataValue::Binary(b) => assert_eq!(b, &vec![1, 2, 3, 4, 5]),
-            _ => panic!("Expected binary value"),
+            CustomDataValue::String(s) => assert_eq!(s, "AQIDBAU="),
+            _ => panic!("Expected string value"),
         }
         assert_eq!(
             cd.items[1].last_modification_time.as_ref().unwrap().time,

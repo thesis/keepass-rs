@@ -477,6 +477,51 @@ mod file_read_tests {
         Ok(())
     }
 
+    /// KeePassXC writes `KPXC_DECRYPTION_TIME_PREFERENCE` as the text "1000", which is also valid
+    /// base64.
+    #[test]
+    fn custom_data_written_by_keepassxc_reads_as_strings() -> Result<(), DatabaseOpenError> {
+        let name = "test_db_kdbx4_pykeepass_fields_after_history.kdbx";
+        let db = Database::open(
+            &mut File::open(Path::new("tests/resources").join(name))?,
+            DatabaseKey::new().with_password(&fixture_password(name)),
+        )?;
+
+        let value = |key| db.meta.custom_data.get(key).and_then(|item| item.value.clone());
+        assert_eq!(
+            value("KPXC_DECRYPTION_TIME_PREFERENCE"),
+            Some(CustomDataValue::String("1000".to_string()))
+        );
+        assert_eq!(
+            value("_LAST_MODIFIED"),
+            Some(CustomDataValue::String(
+                "Sun Jan 12 03:51:58 2020 GMT".to_string()
+            ))
+        );
+
+        let name = "test_db_kdbx41_features.kdbx";
+        let db = Database::open(
+            &mut File::open(Path::new("tests/resources").join(name))?,
+            DatabaseKey::new().with_password(&fixture_password(name)),
+        )?;
+        let groups = db.iter_all_groups().map(|g| g.custom_data.clone());
+        let entries = db.iter_all_entries().map(|e| e.custom_data.clone());
+        for custom_data in std::iter::once(db.meta.custom_data.clone())
+            .chain(groups)
+            .chain(entries)
+        {
+            for (key, item) in custom_data {
+                assert!(
+                    matches!(item.value, Some(CustomDataValue::String(_))),
+                    "{key}: {:?}",
+                    item.value
+                );
+            }
+        }
+
+        Ok(())
+    }
+
     #[test]
     #[cfg(feature = "challenge_response")]
     fn open_kdbx4_with_challenge_response_key() -> Result<(), DatabaseOpenError> {

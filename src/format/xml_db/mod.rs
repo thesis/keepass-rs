@@ -481,6 +481,92 @@ mod tests {
         }
     }
 
+    fn parse_entry_fields(fields: &str, cipher: &mut dyn Cipher) -> Result<crate::db::Database, ParseXmlError> {
+        let xml = format!(
+            "<KeePassFile><Meta></Meta><Root><Group><UUID>tP/vJ/3uSHyomfPZ4dXVlg==</UUID><Name></Name>\
+             <Entry><UUID>AAECAwQFBgcICQoLDA0ODw==</UUID>{fields}</Entry></Group></Root></KeePassFile>"
+        );
+        parse_xml(xml.as_bytes(), &[], cipher)
+    }
+
+    /// Other writers can put the same text in a file with character references, CDATA or
+    /// comments, or with a line break the XML parser normalizes.
+    #[test]
+    fn values_made_only_of_whitespace_are_read() {
+        let cases = [
+            ("<Value> </Value>", " "),
+            ("<Value>\t\n</Value>", "\t\n"),
+            ("<Value>\r\n</Value>", "\n"),
+            ("<Value>&#13;&#10;</Value>", "\r\n"),
+            ("<Value>&#32;&#x9;</Value>", " \t"),
+            ("<Value><![CDATA[ ]]> </Value>", "  "),
+            ("<Value> <!-- comment --> </Value>", "  "),
+            (r#"<Value Protected="False"> </Value>"#, " "),
+            (r#"<Value xml:space="preserve"> </Value>"#, " "),
+            ("<Value></Value>", ""),
+            ("<Value/>", ""),
+            ("<Value> a </Value>", " a "),
+            ("<Value> &amp; </Value>", " & "),
+            ("<Value>&#160;</Value>", "\u{a0}"),
+        ];
+        for (value, expected) in cases {
+            let fields = format!("<String><Key>k</Key>{value}</String>");
+            let mut cipher = crate::config::InnerCipherConfig::Plain.get_cipher(&[]).unwrap();
+            let db = parse_entry_fields(&fields, &mut *cipher).unwrap();
+            let entry = db.entries.values().next().unwrap();
+            assert_eq!(entry.get("k"), Some(expected), "{value}");
+            assert!(!entry.fields.get("k").unwrap().is_protected(), "{}", value);
+        }
+    }
+
+    /// Encoding a value made only of whitespace changes the length of the document. The protected
+    /// values after it still decrypt, in document order.
+    #[test]
+    fn whitespace_between_protected_values() {
+        let cipher = || {
+            crate::config::InnerCipherConfig::ChaCha20
+                .get_cipher(b"key")
+                .unwrap()
+        };
+        let mut encryptor = cipher();
+        let mut protect =
+            |value: &str| base64_engine::STANDARD.encode(encryptor.decrypt(value.as_bytes()).unwrap());
+
+        let fields = format!(
+            r#"<String><Key>PIN</Key><Value Protected="True">{}</Value></String>
+               <String><Key>Notes</Key><Value>  </Value></String>
+               <String><Key>Spaces</Key><Value Protected="True">{}</Value></String>
+               <String><Key>Title</Key><Value>&#9;</Value></String>
+               <String><Key>Password</Key><Value Protected="True">{}</Value></String>"#,
+            protect("1234"),
+            protect("  "),
+            protect("password"),
+        );
+        let db = parse_entry_fields(&fields, &mut *cipher()).unwrap();
+        let entry = db.entries.values().next().unwrap();
+        assert_eq!(entry.get("PIN"), Some("1234"));
+        assert_eq!(entry.get("Notes"), Some("  "));
+        assert_eq!(entry.get("Spaces"), Some("  "));
+        assert!(entry.fields.get("Spaces").unwrap().is_protected());
+        assert_eq!(entry.get("Title"), Some("\t"));
+        assert_eq!(entry.get("Password"), Some("password"));
+    }
+
+    /// The attribute that marks an encoded value is for the parser's own use. A file that carries
+    /// it is refused, so its text cannot read differently here than in other readers.
+    #[test]
+    fn a_value_with_the_reserved_attribute_is_refused() {
+        let fields = format!(
+            r#"<String><Key>k</Key><Value {}="True">IA==</Value></String>"#,
+            protected::WHITESPACE_BASE64
+        );
+        let mut cipher = crate::config::InnerCipherConfig::Plain.get_cipher(&[]).unwrap();
+        assert!(matches!(
+            parse_entry_fields(&fields, &mut *cipher),
+            Err(ParseXmlError::Xml(_))
+        ));
+    }
+
     #[test]
     fn test_deserialize_legacy_deleted_object_deletion_time() {
         let deleted_object: DeletedObject = quick_xml::de::from_str(
