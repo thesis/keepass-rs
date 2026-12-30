@@ -13,5 +13,5 @@ pub(crate) use stack::MEMORY;
 
 pub(crate) const PROTECTION: crate::Protection = crate::Protection::Locked;
 
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 pub(crate) use stack::tests::DEEPEST;

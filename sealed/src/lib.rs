@@ -192,6 +192,7 @@ pub enum Protection {
 /// This line is an error where the build has less:
 ///
 /// ```
+/// # #[cfg(not(target_arch = "wasm32"))]
 /// const _: () = assert!(sealed_values::PROTECTION.is_locked());
 /// ```
 pub const PROTECTION: Protection = backend::PROTECTION;

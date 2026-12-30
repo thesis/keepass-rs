@@ -630,13 +630,14 @@ mod tests {
         assert_eq!(left_after(super::aarch64::clear), 0);
         #[cfg(target_arch = "x86")]
         {
-            // What is longer than each of them knows of stays.
-            let (sse, avx, avx512) = (8 * 16, 8 * 32, 8 * 64);
+            // The first two leave what they do not know of. `vzeroall` zeros
+            // these eight registers at any length. The AVX-512 one adds the
+            // masks, which this test does not fill.
             let has_avx512 = std::arch::is_x86_feature_detected!("avx512f");
-            let all = if has_avx512 { avx512 } else { avx };
+            let (sse, all) = (8 * 16, if has_avx512 { 8 * 64 } else { 8 * 32 });
             assert_eq!(left_after(super::x86::without_sse), all);
             assert_eq!(left_after(super::x86::with_sse), all - sse);
-            assert_eq!(left_after(super::x86::with_avx), all - avx);
+            assert_eq!(left_after(super::x86::with_avx), 0);
             if has_avx512 {
                 assert_eq!(left_after(super::x86::with_avx512), 0);
             }

@@ -119,7 +119,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      CARGO_BUILD_TARGET: armv7-unknown-linux-musleabihf
+      # Not CARGO_BUILD_TARGET, as that would build `cross` for it too.
+      TARGET: armv7-unknown-linux-musleabihf
       # The tests start themselves again, and look for the memory of the
       # program inside that of QEMU.
       SEALED_VALUES_EMULATOR: qemu-arm
@@ -137,14 +138,14 @@ jobs:
       - name: install cross
         run: cargo install cross --version 0.2.5 --locked
       - name: run the tests without optimization
-        run: cross test --target "$CARGO_BUILD_TARGET" -p sealed-values -- --nocapture
+        run: cross test --target "$TARGET" -p sealed-values -- --nocapture
       - name: run the tests with optimization
-        run: cross test --target "$CARGO_BUILD_TARGET" -p sealed-values --release -- --nocapture
+        run: cross test --target "$TARGET" -p sealed-values --release -- --nocapture
       - name: measure how long one password takes
-        run: cross test --target "$CARGO_BUILD_TARGET" -p sealed-values --release --test timing -- --ignored --nocapture
+        run: cross test --target "$TARGET" -p sealed-values --release --test timing -- --ignored --nocapture
       - name: run clippy
         if: ${{ !cancelled() }}
-        run: cargo clippy -p sealed-values --all-targets
+        run: cargo clippy -p sealed-values --all-targets --target "$TARGET"
 
   wasm32:
     name: Test on WebAssembly
@@ -161,21 +162,23 @@ jobs:
       - name: install wasm-pack
         run: cargo install wasm-pack --version 0.15.2 --locked
       - name: run the tests without optimization
-        run: wasm-pack test --node sealed -- --lib
+        run: wasm-pack test --node sealed
       - name: run the tests with optimization
-        run: wasm-pack test --node sealed --release -- --lib
+        run: wasm-pack test --node sealed --release
       - name: measure how long one password takes
-        run: wasm-pack test --node sealed --release -- --test timing -- --nocapture
+        run: wasm-pack test --node sealed --release --test timing -- --nocapture
 
       # A program can refuse to build where there is no locked memory.
       - name: check that a program that needs the full protection does not build
         run: |
+          cp sealed/tests/build/locked_only.rs sealed/examples/
           if cargo check -p sealed-values --example locked_only --target wasm32-unknown-unknown 2> said; then
             echo "it built"
             exit 1
           fi
           cat said
           grep -q "this target has no locked memory for secrets" said
+          rm sealed/examples/locked_only.rs
 
       - name: run clippy
         if: ${{ !cancelled() }}
@@ -207,6 +210,7 @@ jobs:
 
       - name: build for targets that no test runs on
         run: |
+          cp sealed/tests/build/locked_only.rs sealed/examples/
           for target in arm-unknown-linux-gnueabi i586-unknown-linux-musl thumbv7neon-unknown-linux-gnueabihf; do
             cargo build -p sealed-values --lib --target "$target"
             cargo check -p sealed-values --example locked_only --target "$target"
