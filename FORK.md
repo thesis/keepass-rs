@@ -3,14 +3,107 @@
 This is a first-party fork of `keepass-rs`. Branch `kin` is the fork's line:
 the one kin pins, with every divergence below and upstream merged in. The
 feature branches (`transformed-key`, `header-length-checks` and the rest) are
-kept as they are, for pull requests to upstream. Keep this diff minimal and
-reviewed; track upstream.
+kept as they are, for pull requests to upstream.
+
+The fork may differ from upstream only in the files `fork/interfaces` lists,
+and in each by no more lines than the list allows. A check enforces that on
+every pull request, so the difference stays reviewed and upstream stays
+mergeable.
+
+## The interface rule
+
+Three files under `fork/` hold the rule:
+
+```
+fork/upstream-base          the upstream commit the fork last merged
+fork/interfaces             every file that differs from that commit,
+                            with a reason and a line budget
+fork/check-interfaces.sh    compares the two with the tree
+```
+
+An interface is a file where the fork meets upstream: upstream has it, and
+the fork changes it. `fork/interfaces` gives each one a line: a budget, the
+path and the reason. The budget is the most lines the file may differ by
+from the base, counting lines added plus lines removed as `git diff
+--numstat` does. Files upstream does not have are listed as `fork-only`,
+with no budget. The list is grouped by purpose, so it reads as a summary of
+what the fork changes.
+
+`fork/check-interfaces.sh` fails when:
+
+- a file differs from the base and is not in the list;
+- a listed file differs by more lines than its budget;
+- a listed file no longer differs, so the list shrinks only by an edit
+  that removes the line;
+- the branch has not merged the commit `fork/upstream-base` names.
+
+It then prints the size of the divergence, by group and in total. Run it
+before pushing:
+
+```sh
+sh fork/check-interfaces.sh
+```
+
+It reads the working tree, so it sees changes not yet committed. It needs
+the base commit in the repository; `--fetch` gets it from upstream when it
+is missing, as in a shallow clone. `fork/check-interfaces-test.sh` tests the
+check itself. The `Fork Interfaces` workflow runs both on every pull request
+and on every push to `kin`.
+
+### Changing the fork
+
+- **A change inside an interface** needs nothing more while the file stays
+  within its budget. When it outgrows the budget, raise the budget in the
+  same pull request and give the reason in the commit message.
+- **A change to a file outside the interfaces** needs a new line in
+  `fork/interfaces`, under the group it serves or a new group, with its
+  reason. Set the budget at the lines the file differs by plus a tenth, and
+  at least 5 more.
+- **A new file** is listed as `fork-only`. Prefer one: upstream never
+  conflicts with a file it does not have. Put new code in a fork-only
+  module and keep the change to upstream's file to the call into it.
+- **An interface that goes away**, because upstream took the change or the
+  fork dropped it, has its line removed.
 
 ## Tracking upstream
 
-`kin` merges `upstream/master` as it moves; the last merge took upstream up to
-`4abbda8` (keep a replaced entry version in history once). Where upstream and
-the fork changed the same code, the merge keeps both:
+The `Upstream Merge` workflow runs every week. It merges `upstream/master`
+into `kin` on the runner, runs the interface check against the new base and
+runs the tests. The run fails when the merge conflicts, when the result
+falls outside the interfaces, or when a test fails. It pushes nothing. To
+take a new upstream:
+
+1. Fetch upstream and merge it into a branch from `kin`:
+
+   ```sh
+   git fetch upstream
+   git switch -c merge-upstream origin/kin
+   git merge upstream/master
+   ```
+
+2. Resolve the conflicts. They can only be in the interfaces;
+   `fork/interfaces` says why the fork changed each file. Record under
+   "Merged so far", below, each place where upstream and the fork changed
+   the same code and what the merge kept.
+3. Put the merged commit in `fork/upstream-base`, as part of the merge
+   commit:
+
+   ```sh
+   git rev-parse upstream/master
+   ```
+
+4. Run `sh fork/check-interfaces.sh`. Remove the line of each interface that
+   no longer differs. Where a file now exceeds its budget because of how the
+   conflict resolved, raise the budget and give the reason in the commit
+   message. A file that newly differs needs a line, as for any change.
+5. Run the tests, `cargo test --all-features`, then open a pull request
+   to `kin`.
+
+### Merged so far
+
+The last merge took upstream up to `4abbda8` (keep a replaced entry version
+in history once). Where upstream and the fork changed the same code, the
+merge keeps both:
 
 - Timestamps: upstream reads an empty timestamp as the epoch baseline and
   refuses a Base64 one under 8 bytes; the fork already refused the short one,
@@ -140,6 +233,50 @@ database with a 64 MiB attachment (`longest_gap_between_consultations`):
 about 4 to 6 ms, a megabyte of HMAC-SHA-256. After the last consultation
 the parsed XML becomes a `Database` (about 5 ms for 200 entries; it grows
 with the entries, not with attachments). Tests: `tests/cancel_open.rs`.
+
+## Protected values stay out of the XML document
+
+Protected values share one key stream in document order, and serde does
+not keep that order. So a pass over the XML decrypts them before serde
+reads it (`src/format/xml_db/protected.rs`). Upstream writes the results
+back into the document, which puts every password of the database into
+one plain buffer and then into the strings of quick-xml and serde.
+
+Here the pass writes a token in place of each value, and keeps the values
+in a list that is zeroed on drop (`src/format/xml_db/deferred.rs`, new).
+serde reads only tokens. A token can be longer than its value, so the
+copy of the document is sized before it is made, and it is zeroed on
+drop: the notes and other ordinary text do not stay in freed memory
+through it. An entry's string and an attachment in
+`Meta/Binaries` then take their value from the list, and it moves into
+`Value::Protected` without a copy. Each document's tokens hold a random
+number, so text in a file cannot name a value.
+
+Any other element marked `Protected` has no protected type in the
+`Database`. Its value reads as before, as Base64 text in an ordinary
+string. The document holds an XML entity for it, which the deserializer
+resolves.
+
+`tests/no_plain_copies.rs` opens a database under an allocator that
+records every block as it is freed, and looks there for the protected
+values, the document and the inner stream key.
+
+The inner stream key opens every protected value. It sits in a KDBX4
+file's decrypted payload, next to the XML that holds them. The parser
+copies it into a buffer that is zeroed on drop and zeroes it in the
+payload at once. The hashes and ciphers that take the key zero their
+state on drop, which needs the `zeroize` features `Cargo.toml` turns on.
+
+What still leaves copies in freed memory:
+
+- gunzip's window, 32 KiB, for a compressed file. It can hold the inner
+  stream key, and an attachment that a KDBX4 file marks protected, since
+  the payload has attachments in the clear.
+- The buffers that build a payload on save. They hold the same.
+- The KDBX3 open. It shares the XML code, but its decrypted payload is in
+  plain vectors. The file's header carries the inner stream key beside
+  it, not encrypted, so that payload is as good as the values in it.
+  The buffers that decompress an attachment are plain too.
 
 ## Timestamps: jiff, not chrono
 
