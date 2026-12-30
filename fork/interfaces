@@ -95,3 +95,4 @@ fork-only  fork/upstream-base             the upstream commit last merged
 fork-only  fork/interfaces                this list
 fork-only  fork/check-interfaces.sh       the check that enforces this list
 fork-only  fork/check-interfaces-test.sh  tests for the check
+fork-only  .github/workflows/fork-interfaces.yml runs the check and its tests
