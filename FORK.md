@@ -27,9 +27,34 @@ the fork changed the same code, the merge keeps both:
   version, and `Database::upgrade` moves a KDBX 4.0 database to 4.1. The fork's
   capturing and reusing saves return the same error.
 
-Two misreads remain in the merged code and are recorded as ignored tests in
-`tests/value_round_trips.rs`: a value made only of whitespace reads back empty,
-and a custom data string that is valid base64 reads back as bytes.
+## Values read back as they were written
+
+Two misreads in the XML reader are fixed here; upstream still has both.
+`tests/value_round_trips.rs` checks the round trips, and `tests/cross_tool.rs`
+checks whitespace against keepassxc-cli in both directions.
+
+- **Whitespace** (`src/format/xml_db/protected.rs`): quick-xml's deserializer
+  skips text that is only whitespace before it reads a struct's content, and
+  it ignores `xml:space`, so `<Value> </Value>` read as an empty field. The
+  pass that decrypts protected values now also replaces such a `<Value>`'s
+  text in a `<String>` by the same text in base64 and marks it with the
+  attribute `WhitespaceBase64`, which `StringValue` decodes. That attribute
+  exists only between the pass and the deserializer; a file that already
+  carries it fails to open. The writer is unchanged: it writes the text as it
+  is, as KeePassXC does.
+- **Unicode spaces** (`src/format/xml_db/custom_serde.rs`): `cs_opt_string`
+  read any text that `str::trim` empties as missing, which drops U+00A0 and
+  other Unicode spaces as well as XML whitespace. Free text (field values,
+  group notes, the generator, the database name, description and default user
+  name, override URLs, auto-type sequences, custom icon names) reads through
+  `cs_opt_text`, which treats only the empty string as missing. Tags still
+  read through `cs_opt_string`: KeePass and KeePassXC trim each tag too.
+- **Custom data** (`src/format/xml_db/meta.rs`): the reader decoded any custom
+  data value that parsed as base64 and returned bytes, so "true", "1000" or
+  the empty string came back as `CustomDataValue::Binary`. The XML has no
+  marker for bytes, and KeePass and KeePassXC store custom data as strings.
+  Every value now reads as `CustomDataValue::String`. A `Binary` value is
+  still written as its base64 text and reads back as that text.
 
 ## What changed
 

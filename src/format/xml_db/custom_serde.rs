@@ -126,6 +126,26 @@ pub mod cs_opt_fromstr {
     }
 }
 
+/// Optional free text that may be missing or empty (e.g. `<Notes></Notes>` or `<Notes/>`). Text
+/// made only of whitespace is kept, since a user may have typed it.
+pub mod cs_opt_text {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(data: &Option<String>, s: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        super::cs_opt_string::serialize(data, s)
+    }
+
+    pub fn deserialize<'de, D>(d: D) -> Result<Option<String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(Option::<String>::deserialize(d)?.filter(|s| !s.is_empty()))
+    }
+}
+
 /// Optional stringly value that may be missing or empty
 /// (e.g. `<Name></Name>` or `<Name/>`)
 pub mod cs_opt_string {
