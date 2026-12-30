@@ -3,8 +3,8 @@
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
-use crate::stack::{Failed, LockedStack};
-use crate::Error;
+use super::stack::LockedStack;
+use crate::{Error, Failed};
 
 /// The most stacks there are at once. A call that finds them all in use
 /// waits, which takes microseconds. So the locked memory in use has a bound,
@@ -13,12 +13,12 @@ const MOST: usize = 4;
 
 static BENCH: Bench = Bench::new();
 
-/// Runs `work` on a locked stack. The rules of [`LockedStack::run`] apply.
+/// Runs `work` on a locked stack, which is wiped after it. The rules of [`LockedStack::run`] apply.
 ///
 /// `work` must not call this again: with every stack in use by such a call,
 /// all of them would wait for ever. So this is not public, and no caller's
 /// code runs inside.
-pub(crate) fn on_locked_stack(work: impl FnOnce() -> Result<(), Failed>) -> Result<(), Error> {
+pub(crate) fn run_and_wipe(work: impl FnOnce() -> Result<(), Failed>) -> Result<(), Error> {
     BENCH.run(LockedStack::new, work)
 }
 

@@ -4,10 +4,6 @@
 //! before or after. A compiler may save a register at the start of a
 //! function and put it back at the end, after the clearing.
 
-/// Whether [`clear`] knows this processor's registers. No locked stack is
-/// made where it does not.
-pub(crate) const CAN_CLEAR: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
-
 /// Zeros every register that a called function may leave changed.
 ///
 /// Ciphers and copies leave pieces of a key stream in the vector registers.
@@ -32,6 +28,30 @@ pub(crate) fn clear() {
     }
     #[cfg(all(target_arch = "aarch64", not(miri)))]
     aarch64::clear();
+    #[cfg(all(target_arch = "x86", not(miri)))]
+    {
+        let clear = if std::arch::is_x86_feature_detected!("avx512f") {
+            x86::with_avx512
+        } else if std::arch::is_x86_feature_detected!("avx") {
+            x86::with_avx
+        } else if std::arch::is_x86_feature_detected!("sse") {
+            x86::with_sse
+        } else {
+            x86::without_sse
+        };
+        // SAFETY: the processor has the registers this one zeros.
+        unsafe { clear() };
+    }
+    #[cfg(all(target_arch = "arm", not(miri)))]
+    {
+        let clear = match arm::vector_registers() {
+            32 => arm::with_32,
+            16 => arm::with_16,
+            _ => arm::with_none,
+        };
+        // SAFETY: the processor has the registers this one zeros.
+        unsafe { clear() };
+    }
 }
 
 /// Under the `sysv64` rules a function may change every vector register, on
@@ -120,6 +140,156 @@ mod x86_64 {
     }
 }
 
+/// Compilers move and convert 64-bit numbers through the x87 registers on
+/// processors like this, so those are zeroed too. They are the MMX registers
+/// as well.
+#[cfg(all(target_arch = "x86", not(miri)))]
+mod x86 {
+    use std::arch::naked_asm;
+
+    macro_rules! zero_the_rest_and_return {
+        ($($vector:literal,)*) => {
+            naked_asm!(
+                $($vector,)*
+                "emms",
+                "fldz", "fldz", "fldz", "fldz", "fldz", "fldz", "fldz", "fldz",
+                "fstp st(0)", "fstp st(0)", "fstp st(0)", "fstp st(0)",
+                "fstp st(0)", "fstp st(0)", "fstp st(0)", "fstp st(0)",
+                "xor eax, eax", "xor ecx, ecx", "xor edx, edx",
+                "ret",
+            )
+        };
+    }
+
+    /// # Safety
+    ///
+    /// The processor must have AVX-512F.
+    #[unsafe(naked)]
+    pub(super) unsafe extern "C" fn with_avx512() {
+        // Only 64-bit code has more than eight vector registers.
+        zero_the_rest_and_return!(
+            "kxorw k0, k0, k0",
+            "kxorw k1, k1, k1",
+            "kxorw k2, k2, k2",
+            "kxorw k3, k3, k3",
+            "kxorw k4, k4, k4",
+            "kxorw k5, k5, k5",
+            "kxorw k6, k6, k6",
+            "kxorw k7, k7, k7",
+            "vzeroall",
+        )
+    }
+
+    /// # Safety
+    ///
+    /// The processor must have AVX.
+    #[unsafe(naked)]
+    pub(super) unsafe extern "C" fn with_avx() {
+        zero_the_rest_and_return!("vzeroall",)
+    }
+
+    /// # Safety
+    ///
+    /// The processor must have SSE.
+    #[unsafe(naked)]
+    pub(super) unsafe extern "C" fn with_sse() {
+        zero_the_rest_and_return!(
+            "xorps xmm0, xmm0",
+            "xorps xmm1, xmm1",
+            "xorps xmm2, xmm2",
+            "xorps xmm3, xmm3",
+            "xorps xmm4, xmm4",
+            "xorps xmm5, xmm5",
+            "xorps xmm6, xmm6",
+            "xorps xmm7, xmm7",
+        )
+    }
+
+    /// # Safety
+    ///
+    /// The processor must have MMX.
+    #[unsafe(naked)]
+    pub(super) unsafe extern "C" fn without_sse() {
+        zero_the_rest_and_return!()
+    }
+}
+
+/// The start of a function of ARM code. Targets whose name starts with
+/// `thumb` use Thumb code. There `bx pc` changes to ARM code, which starts
+/// after the `nop`. In ARM code it only jumps over the `nop`.
+#[cfg(all(target_arch = "arm", not(miri)))]
+macro_rules! to_arm_code {
+    () => {
+        ".p2align 2\nbx pc\nnop\n.arm"
+    };
+}
+#[cfg(all(target_arch = "arm", not(miri)))]
+use to_arm_code;
+
+/// `d8` to `d15` are the caller's, whole, and hold its values again by now.
+#[cfg(all(target_arch = "arm", not(miri)))]
+mod arm {
+    use std::arch::naked_asm;
+
+    /// How many 64-bit vector registers the processor has.
+    pub(super) fn vector_registers() -> usize {
+        const VFP: libc::c_ulong = 1 << 6;
+        /// NEON, or another unit with all 32.
+        const ALL: libc::c_ulong = 1 << 12 | 1 << 19;
+        // SAFETY: reads a list that the kernel gave the process.
+        let has = unsafe { libc::getauxval(libc::AT_HWCAP) };
+        if has & ALL != 0 {
+            32
+        } else if has & VFP != 0 {
+            16
+        } else {
+            0
+        }
+    }
+
+    /// `vmov dN, r0, r0`, as a number: an assembler refuses it for a target
+    /// without those registers.
+    macro_rules! zero_and_return {
+        ($($first:literal $($d:literal)*)?) => {
+            naked_asm!(
+                super::to_arm_code!(),
+                "mov r0, #0",
+                $($(concat!(".inst ", $first, " + ", $d),)*)?
+                "mov r1, #0",
+                "mov r2, #0",
+                "mov r3, #0",
+                "mov r12, #0",
+                "bx lr",
+            )
+        };
+    }
+
+    /// # Safety
+    ///
+    /// The processor must have 32 vector registers.
+    #[unsafe(naked)]
+    pub(super) unsafe extern "C" fn with_32() {
+        // From 32, the number has d16 to d31.
+        zero_and_return!(0xec400b10 0 1 2 3 4 5 6 7 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47)
+    }
+
+    /// # Safety
+    ///
+    /// The processor must have 16 vector registers.
+    #[unsafe(naked)]
+    pub(super) unsafe extern "C" fn with_16() {
+        zero_and_return!(0xec400b10 0 1 2 3 4 5 6 7)
+    }
+
+    /// # Safety
+    ///
+    /// None. It has the type of the others.
+    #[unsafe(naked)]
+    pub(super) unsafe extern "C" fn with_none() {
+        zero_and_return!()
+    }
+}
+
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 mod aarch64 {
     use std::arch::naked_asm;
@@ -194,10 +364,10 @@ mod aarch64 {
     }
 }
 
-#[cfg(all(test, not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(test, not(miri)))]
 #[allow(clippy::arithmetic_side_effects, clippy::unwrap_used)]
 mod tests {
-    use crate::stack::{tests::LEAVE_REGISTERS, LockedStack};
+    use crate::backend::stack::{tests::LEAVE_REGISTERS, LockedStack};
     use std::cell::{Cell, RefCell};
 
     /// The vector registers, 64 bytes for each, then the general ones.
@@ -253,7 +423,7 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     type Between = unsafe extern "sysv64" fn();
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(not(target_arch = "x86_64"))]
     type Between = unsafe extern "C" fn();
 
     #[cfg(target_arch = "x86_64")]
@@ -261,10 +431,15 @@ mod tests {
     unsafe extern "sysv64" fn nothing() {
         std::arch::naked_asm!("ret")
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86"))]
     #[unsafe(naked)]
     unsafe extern "C" fn nothing() {
         std::arch::naked_asm!("ret")
+    }
+    #[cfg(target_arch = "arm")]
+    #[unsafe(naked)]
+    unsafe extern "C" fn nothing() {
+        std::arch::naked_asm!("bx lr")
     }
 
     /// Puts the pattern in every register, calls `between`, and stores them.
@@ -341,13 +516,102 @@ mod tests {
             0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
     }
 
+    /// As above. The general registers and the x87 ones each have 16 bytes
+    /// of `after.general`.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have the registers that `between` zeros.
+    #[cfg(target_arch = "x86")]
+    unsafe fn fill_call_store(pattern: &[u8; 64], between: Between, after: &mut Registers) {
+        macro_rules! function {
+            ($name:ident, $kind:literal) => {
+                #[unsafe(naked)]
+                unsafe extern "C" fn $name(pattern: *const u8, between: Between, after: *mut Registers) {
+                    function!(@body $kind, "0" "1" "2" "3" "4" "5" "6" "7")
+                }
+            };
+            (@body $kind:literal, $($i:literal)*) => {
+                // Three pushes and the return address keep the stack aligned.
+                std::arch::naked_asm!(
+                    "push ebx", "push esi", "push edi",
+                    "mov eax, [esp + 16]", "mov ebx, [esp + 20]", "mov esi, [esp + 24]",
+                    $(concat!("vmovups ", $kind, $i, ", [eax]"),)*
+                    $(concat!("movq mm", $i, ", [eax]"),)*
+                    "emms",
+                    "mov eax, [eax]", "mov ecx, eax", "mov edx, eax",
+                    "call ebx",
+                    "mov [esi + 2048], eax", "mov [esi + 2052], ecx", "mov [esi + 2056], edx",
+                    $(concat!("movq [esi + 2064 + 8 * ", $i, "], mm", $i),)*
+                    "emms",
+                    $(concat!("vmovups [esi + 64 * ", $i, "], ", $kind, $i),)*
+                    "pop edi", "pop esi", "pop ebx",
+                    "ret",
+                )
+            };
+        }
+        function!(with_avx512, "zmm");
+        function!(with_avx, "ymm");
+        // SAFETY: the processor has these registers, and `after` has 64
+        // bytes for each vector register, then 144 for the rest.
+        unsafe {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                with_avx512(pattern.as_ptr(), between, after);
+            } else {
+                assert!(std::arch::is_x86_feature_detected!("avx"), "this test needs AVX");
+                with_avx(pattern.as_ptr(), between, after);
+            }
+        }
+    }
+
+    /// As above. `d0` to `d31` have 8 bytes each of `after.vector`, and the
+    /// caller's `d8` to `d15` are left alone.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have the registers that `between` zeros.
+    #[cfg(target_arch = "arm")]
+    unsafe fn fill_call_store(pattern: &[u8; 64], between: Between, after: &mut Registers) {
+        macro_rules! function {
+            ($($d:literal $code:literal)*) => {
+                #[unsafe(naked)]
+                unsafe extern "C" fn all(pattern: *const u8, between: Between, after: *mut Registers) {
+                    // The numbers are `vmov dN, r0, r0` and `vmov r0, r1, dN`.
+                    std::arch::naked_asm!(
+                        super::to_arm_code!(),
+                        "push {{r4, r5, r6, lr}}",
+                        "mov r4, r0", "mov r5, r1", "mov r6, r2",
+                        "ldr r0, [r4]",
+                        $(concat!(".inst 0xec400b10 + ", $code),)*
+                        "mov r1, r0", "mov r2, r0", "mov r3, r0", "mov r12, r0",
+                        "blx r5",
+                        "str r0, [r6, #2048]", "str r1, [r6, #2052]", "str r2, [r6, #2056]",
+                        "str r3, [r6, #2060]", "str r12, [r6, #2064]",
+                        $(
+                            concat!(".inst 0xec510b10 + ", $code),
+                            concat!("str r0, [r6, #8 * ", $d, "]"),
+                            concat!("str r1, [r6, #8 * ", $d, " + 4]"),
+                        )*
+                        "pop {{r4, r5, r6, pc}}",
+                    )
+                }
+            };
+        }
+        function!(0 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7
+            16 32 17 33 18 34 19 35 20 36 21 37 22 38 23 39
+            24 40 25 41 26 42 27 43 28 44 29 45 30 46 31 47);
+        assert_eq!(super::arm::vector_registers(), 32, "this test needs all of them");
+        // SAFETY: the processor has these registers, and `after` has room.
+        unsafe { all(pattern.as_ptr(), between, after) }
+    }
+
     #[test]
     fn no_register_keeps_what_it_had() {
         #[cfg(target_arch = "x86_64")]
         let avx512 = std::arch::is_x86_feature_detected!("avx512f");
         let before = left_after(nothing);
         println!("{before} bytes of the pattern stay when nothing clears them");
-        assert!(before > 400, "the test sees too little: {before}");
+        assert!(before > 200, "the test sees too little: {before}");
         #[cfg(target_arch = "x86_64")]
         {
             // Without AVX it knows of no register that is longer than 16
@@ -364,7 +628,28 @@ mod tests {
         }
         #[cfg(target_arch = "aarch64")]
         assert_eq!(left_after(super::aarch64::clear), 0);
+        #[cfg(target_arch = "x86")]
+        {
+            // What is longer than each of them knows of stays.
+            let (sse, avx, avx512) = (8 * 16, 8 * 32, 8 * 64);
+            let has_avx512 = std::arch::is_x86_feature_detected!("avx512f");
+            let all = if has_avx512 { avx512 } else { avx };
+            assert_eq!(left_after(super::x86::without_sse), all);
+            assert_eq!(left_after(super::x86::with_sse), all - sse);
+            assert_eq!(left_after(super::x86::with_avx), all - avx);
+            if has_avx512 {
+                assert_eq!(left_after(super::x86::with_avx512), 0);
+            }
+            println!("AVX-512: {has_avx512}");
+        }
+        #[cfg(target_arch = "arm")]
+        {
+            assert_eq!(left_after(super::arm::with_none), 24 * 8);
+            assert_eq!(left_after(super::arm::with_16), 16 * 8);
+            assert_eq!(left_after(super::arm::with_32), 0);
+        }
     }
+
     /// A whole call on a locked stack, as every operation makes, which ends
     /// its work with the pattern in the registers.
     fn call_on_locked_stack() {
@@ -381,7 +666,7 @@ mod tests {
     unsafe extern "sysv64" fn a_call() {
         call_on_locked_stack();
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(not(target_arch = "x86_64"))]
     unsafe extern "C" fn a_call() {
         call_on_locked_stack();
     }

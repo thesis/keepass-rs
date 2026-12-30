@@ -1,6 +1,5 @@
 //! Values encrypted in memory, and the keys that open them.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
@@ -8,11 +7,10 @@ use sha2::{Digest, Sha256, Sha512};
 use shrouded::{Expose, ExposeMut, ShroudedArray, ShroudedBytes, ShroudedString};
 use zeroize::Zeroize;
 
-use crate::bench::on_locked_stack;
-use crate::stack::{Failed, LOCKED};
-use crate::Error;
+use crate::backend::{run_and_wipe, MEMORY};
+use crate::{Error, Failed};
 
-/// How much of a value is on the locked stack at once.
+/// How much of a value is on the stack at once.
 const PIECE: usize = 1024;
 
 /// The cipher of a KDBX file's inner stream.
@@ -55,9 +53,9 @@ impl StreamKey {
     /// The key of a KDBX file's inner stream, from the bytes in its inner
     /// header. Those are secret: pass them from locked memory.
     pub fn new(cipher: Cipher, inner_key: &[u8]) -> Result<Self, Error> {
-        let mut secret = ShroudedArray::<44>::new_with_policy(LOCKED)?;
+        let mut secret = ShroudedArray::<44>::new_with_policy(MEMORY)?;
         let to = secret.expose_mut();
-        on_locked_stack(|| {
+        run_and_wipe(|| {
             match cipher {
                 Cipher::ChaCha20 => copy(to, &Sha512::digest(inner_key)),
                 Cipher::Salsa20 => copy(to, &Sha256::digest(inner_key)),
@@ -69,9 +67,9 @@ impl StreamKey {
 
     /// The key for values that come from no file.
     fn random() -> Result<Self, Error> {
-        let mut secret = ShroudedArray::<44>::new_with_policy(LOCKED)?;
+        let mut secret = ShroudedArray::<44>::new_with_policy(MEMORY)?;
         let to = secret.expose_mut();
-        on_locked_stack(|| fill_random(b"sealed-values: key of new values", to))?;
+        run_and_wipe(|| fill_random(b"sealed-values: key of new values", to))?;
         Ok(Self {
             secret,
             cipher: Cipher::ChaCha20,
@@ -90,8 +88,8 @@ impl StreamKey {
     }
 
     /// Encrypts or decrypts `piece`, which starts `skip` bytes into the
-    /// value at `place`. Its locals hold the key: call it on a locked stack
-    /// only.
+    /// value at `place`. Its locals hold the key: call it in
+    /// [`run_and_wipe`] only.
     #[inline(never)]
     fn apply(&self, place: Place, skip: usize, piece: &mut [u8]) -> Result<(), Failed> {
         let (key, nonce) = self.secret.expose().split_at(32);
@@ -140,18 +138,16 @@ fn copy(to: &mut [u8], from: &[u8]) {
 
 /// The random bytes that a new key is made from. That is also the most a key
 /// can have.
-#[cfg(any(unix, windows))]
 const RANDOM_INPUT: usize = 64;
 
-/// Fills `to` with a new key. Runs on a locked stack. `use_of_it` differs
-/// for each kind of key.
+/// Fills `to` with a new key. Call it in [`run_and_wipe`] only. `use_of_it`
+/// differs for each kind of key.
 ///
 /// The key is a hash of random bytes, not the bytes. The system's generator
 /// may keep a block of what it gave, in ordinary memory: Windows keeps the
 /// last 16 bytes. Then the other 48 are still unknown. That is 384 bits,
 /// more than the 256 of any cipher here, and a hash of them says nothing about
 /// itself to someone who has the block.
-#[cfg(any(unix, windows))]
 pub(crate) fn fill_random(use_of_it: &[u8], to: &mut [u8]) -> Result<(), Failed> {
     let mut input = [0u8; RANDOM_INPUT];
     if to.len() > input.len() {
@@ -174,12 +170,6 @@ pub(crate) fn fill_random(use_of_it: &[u8], to: &mut [u8]) -> Result<(), Failed>
     filled
 }
 
-/// Not reached: there is no locked memory to fill either.
-#[cfg(not(any(unix, windows)))]
-fn fill_random(_: &[u8], _: &mut [u8]) -> Result<(), Failed> {
-    Err(Failed::Random)
-}
-
 /// The key for values that come from no file, while any of them lives. The
 /// last one takes the key with it.
 static MEMORY_KEY: Mutex<Weak<StreamKey>> = Mutex::new(Weak::new());
@@ -197,16 +187,19 @@ fn memory_key() -> Result<Arc<StreamKey>, Error> {
 /// Numbers that are each given out once, by any thread. A number is the
 /// nonce of one value, so none may ever come twice, not even under another
 /// key.
-struct Numbers(AtomicU64);
+///
+/// Not an atomic number, as some 32-bit processors have none this long.
+struct Numbers(Mutex<u64>);
 
-static NUMBERS: Numbers = Numbers(AtomicU64::new(0));
+static NUMBERS: Numbers = Numbers(Mutex::new(0));
 
 impl Numbers {
     /// The next number, or an error for ever after the last one.
     fn next(&self) -> Result<u64, Error> {
-        self.0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| Error::NumbersUsedUp)
+        let mut next = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let number = *next;
+        *next = number.checked_add(1).ok_or(Error::NumbersUsedUp)?;
+        Ok(number)
     }
 }
 
@@ -255,21 +248,21 @@ impl SealedValue {
 
     /// The plaintext, in locked memory of its own.
     pub fn reveal(&self) -> Result<ShroudedBytes, Error> {
-        let mut plain = ShroudedBytes::new_with_policy(self.len(), LOCKED, |to| copy(to, &self.bytes))?;
+        let mut plain = ShroudedBytes::new_with_policy(self.len(), MEMORY, |to| copy(to, &self.bytes))?;
         let to = plain.expose_mut();
-        on_locked_stack(|| self.key.apply(self.place, 0, to))?;
+        run_and_wipe(|| self.key.apply(self.place, 0, to))?;
         Ok(plain)
     }
 
     /// The plaintext as text, in locked memory of its own.
     pub fn reveal_text(&self) -> Result<ShroudedString, Error> {
-        let mut plain = ShroudedString::new_with_policy("\0".repeat(self.len()), LOCKED)?;
+        let mut plain = ShroudedString::new_with_policy("\0".repeat(self.len()), MEMORY)?;
         // SAFETY: the bytes are zeros or whole UTF-8 again before the borrow
         // ends. `apply` and `from_utf8` return errors and do not panic, and
         // after a panic `plain` is only wiped.
         let to = unsafe { plain.expose_mut().as_bytes_mut() };
         copy(to, &self.bytes);
-        on_locked_stack(|| {
+        run_and_wipe(|| {
             let opened = self.key.apply(self.place, 0, to);
             let result = opened.and_then(|()| std::str::from_utf8(to).map(drop).map_err(|_| Failed::NotText));
             if result.is_err() {
@@ -287,7 +280,7 @@ impl SealedValue {
             return Ok(false);
         }
         let mut same = false;
-        on_locked_stack(|| {
+        run_and_wipe(|| {
             let mut differs = 0;
             for (mine, theirs) in self.pieces().zip(other.pieces()) {
                 let (mut a, mut b) = ([0; PIECE], [0; PIECE]);
@@ -307,7 +300,7 @@ impl SealedValue {
     /// against it, so it hides a random password and not a poor one.
     pub fn sha256(&self, prefix: &[u8]) -> Result<[u8; 32], Error> {
         let mut out = [0; 32];
-        on_locked_stack(|| {
+        run_and_wipe(|| {
             let mut hash = Sha256::new();
             hash.update(prefix);
             for piece in self.pieces() {
@@ -324,8 +317,8 @@ impl SealedValue {
         (0..).step_by(PIECE).zip(self.bytes.chunks(PIECE))
     }
 
-    /// Decrypts one of the [`pieces`](Self::pieces) into `to`. Call it on a
-    /// locked stack only.
+    /// Decrypts one of the [`pieces`](Self::pieces) into `to`. Call it in
+    /// [`run_and_wipe`] only.
     fn open<'a>(&self, (skip, piece): (usize, &[u8]), to: &'a mut [u8; PIECE]) -> Result<&'a mut [u8], Failed> {
         let to = to.split_at_mut_checked(piece.len()).ok_or(Failed::StreamEnd)?.0;
         copy(to, piece);
@@ -340,11 +333,11 @@ impl std::fmt::Debug for SealedValue {
     }
 }
 
-/// Passes `from` through `change` on a locked stack, a piece at a time, and
+/// Passes `from` through `change` in [`run_and_wipe`], a piece at a time, and
 /// returns what comes out in ordinary memory. So that must be ciphertext.
 fn rewrite(from: &[u8], change: impl Fn(usize, &mut [u8]) -> Result<(), Failed>) -> Result<Vec<u8>, Error> {
     let mut out = vec![0; from.len()];
-    on_locked_stack(|| {
+    run_and_wipe(|| {
         let mut buffer = [0; PIECE];
         for ((skip, from), to) in (0..)
             .step_by(PIECE)
@@ -377,9 +370,9 @@ pub struct StreamWriter {
 impl StreamWriter {
     /// Starts a key stream under a new random key.
     pub fn new(cipher: Cipher) -> Result<Self, Error> {
-        let mut inner_key = ShroudedBytes::new_with_policy(cipher.key_len(), LOCKED, |_| {})?;
+        let mut inner_key = ShroudedBytes::new_with_policy(cipher.key_len(), MEMORY, |_| {})?;
         let to = inner_key.expose_mut();
-        on_locked_stack(|| fill_random(b"sealed-values: inner key of a file", to))?;
+        run_and_wipe(|| fill_random(b"sealed-values: inner key of a file", to))?;
         let key = StreamKey::new(cipher, inner_key.expose())?;
         Ok(Self {
             inner_key,
@@ -419,7 +412,8 @@ impl StreamWriter {
 pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
-    use std::collections::HashSet;
+    #[cfg(target_arch = "wasm32")]
+    use wasm_bindgen_test::wasm_bindgen_test as test;
 
     const CIPHERS: [Cipher; 2] = [Cipher::ChaCha20, Cipher::Salsa20];
 
@@ -464,10 +458,16 @@ pub(crate) mod tests {
     pub(super) fn keep_input(input: &[u8]) {
         INPUTS.with_borrow_mut(|inputs| {
             if let Some(inputs) = inputs {
-                let copied = ShroudedBytes::new_with_policy(input.len(), LOCKED, |to| copy(to, input));
+                let copied = ShroudedBytes::new_with_policy(input.len(), MEMORY, |to| copy(to, input));
                 inputs.push(copied.unwrap());
             }
         });
+    }
+
+    #[test]
+    fn each_target_has_the_protection_that_the_docs_say() {
+        let locked = !cfg!(target_arch = "wasm32");
+        assert_eq!(crate::PROTECTION.is_locked(), locked);
     }
 
     #[test]
@@ -578,9 +578,10 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(not(target_arch = "wasm32"))] // It has no threads.
     fn no_two_values_share_a_key_stream() {
         // The ciphertext of zeros is the key stream itself.
-        let blocks = Mutex::new(HashSet::new());
+        let blocks = Mutex::new(std::collections::HashSet::new());
         let (threads, each) = if cfg!(miri) { (3, 3) } else { (16, 500) };
         std::thread::scope(|s| {
             for _ in 0..threads {
@@ -598,8 +599,9 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
     fn numbers_end_and_do_not_start_again() {
-        let numbers = Numbers(AtomicU64::new(u64::MAX - 3));
+        let numbers = Numbers(Mutex::new(u64::MAX - 3));
         let given = Mutex::new(Vec::new());
         std::thread::scope(|s| {
             for _ in 0..4 {
@@ -650,9 +652,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[cfg(not(miri))]
+    #[cfg(not(any(miri, target_arch = "wasm32")))]
     fn no_operation_uses_a_quarter_of_its_stack() {
-        use crate::stack::{tests::DEEPEST, SIZE};
+        use crate::{backend::DEEPEST, SIZE};
         let mut most = 0;
         let mut measure = |name: &str, work: &mut dyn FnMut()| {
             DEEPEST.set(0);

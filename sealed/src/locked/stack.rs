@@ -1,30 +1,16 @@
 //! A stack in locked memory.
 
-use std::mem::size_of;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
 use shrouded::{ExposeMut, Policy, ShroudedBytes};
 use zeroize::Zeroize;
 
-use crate::{registers, Error};
-
-/// The size of a stack: at least four times what any operation uses, which
-/// `no_operation_uses_a_quarter_of_its_stack` measures. A build without
-/// optimization needs more.
-///
-/// All of it is wiped after each call, which is most of what a call costs.
-pub(crate) const SIZE: usize = if cfg!(miri) {
-    // It does not switch to it.
-    4 << 10
-} else if cfg!(debug_assertions) {
-    128 << 10
-} else {
-    32 << 10
-};
+use super::registers;
+use crate::{Error, Failed, SIZE};
 
 /// How this crate gets memory for a secret: locked and guarded, or an error.
 /// Every such request uses this.
-pub(crate) const LOCKED: Policy = Policy::Strict;
+pub(crate) const MEMORY: Policy = Policy::Strict;
 
 /// A stack in locked memory, between two guard pages.
 ///
@@ -37,10 +23,7 @@ impl LockedStack {
     pub(crate) fn new() -> Result<Self, Error> {
         #[cfg(all(test, windows))]
         tests::allow_more_locks();
-        if !registers::CAN_CLEAR {
-            return Err(shrouded::ShroudError::Unsupported("this processor's registers".into()).into());
-        }
-        Ok(Self(ShroudedBytes::new_with_policy(SIZE, LOCKED, |_| {})?))
+        Ok(Self(ShroudedBytes::new_with_policy(SIZE, MEMORY, |_| {})?))
     }
 
     /// Runs `work` on this stack, then clears the registers that a call may
@@ -91,29 +74,9 @@ impl LockedStack {
     }
 }
 
-/// How work on a locked stack failed, in one byte.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Failed {
-    StreamEnd,
-    Random,
-    NotText,
-}
-
-const _: () = assert!(size_of::<Result<(), Failed>>() == 1);
-
-impl From<Failed> for Error {
-    fn from(failed: Failed) -> Self {
-        match failed {
-            Failed::StreamEnd => Error::StreamEnd,
-            Failed::Random => Error::Random,
-            Failed::NotText => Error::NotText,
-        }
-    }
-}
-
 /// Calls `work` with the stack pointer at the end of `memory`, which must
 /// have a guard page on each side. `work` must not panic.
-#[cfg(all(any(unix, windows), not(miri)))]
+#[cfg(not(miri))]
 fn switch(memory: &mut [u8], work: impl FnOnce()) {
     use corosensei::stack::{Stack, StackPointer};
     use std::ptr::NonNull;
@@ -167,9 +130,8 @@ fn switch(memory: &mut [u8], work: impl FnOnce()) {
     corosensei::on_stack(bounds, work);
 }
 
-/// Miri runs no assembly, so it checks everything but the switch. Other
-/// systems never get here, as they have no locked memory for a stack.
-#[cfg(not(all(any(unix, windows), not(miri))))]
+/// Miri runs no assembly, so it checks everything but the switch.
+#[cfg(miri)]
 fn switch(_: &mut [u8], work: impl FnOnce()) {
     work();
 }
@@ -258,7 +220,7 @@ pub(crate) mod tests {
     pub(super) fn allow_more_locks() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         if !DEFAULT_QUOTA.load(std::sync::atomic::Ordering::SeqCst) {
-            ONCE.call_once(crate::memory_tests::system::allow_more_locks);
+            ONCE.call_once(crate::backend::memory_tests::system::allow_more_locks);
         }
     }
 
@@ -385,7 +347,17 @@ pub(crate) mod tests {
     /// Runs one ignored test in a process of its own.
     #[cfg(not(miri))]
     pub(crate) fn child(test: &str) -> std::process::Output {
-        std::process::Command::new(std::env::current_exe().unwrap())
+        let this = std::env::current_exe().unwrap();
+        // An emulated program cannot start another without its emulator.
+        let mut command = match std::env::var_os("SEALED_VALUES_EMULATOR") {
+            Some(emulator) => {
+                let mut command = std::process::Command::new(emulator);
+                command.arg(this);
+                command
+            }
+            None => std::process::Command::new(this),
+        };
+        command
             .args([test, "--exact", "--ignored", "--nocapture"])
             .output()
             .unwrap()
@@ -394,9 +366,9 @@ pub(crate) mod tests {
     #[test]
     #[cfg(not(miri))]
     fn a_call_that_needs_too_much_stack_ends_the_process() {
-        let fits = child("stack::tests::child_uses_half");
+        let fits = child("backend::stack::tests::child_uses_half");
         assert!(fits.status.success(), "{fits:?}");
-        let overflows = child("stack::tests::child_uses_too_much");
+        let overflows = child("backend::stack::tests::child_uses_too_much");
         assert!(!overflows.status.success());
         let said = String::from_utf8_lossy(&overflows.stdout);
         assert!(said.contains("started") && !said.contains("went on"), "{said}");
@@ -420,7 +392,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg(windows)]
     fn the_default_quota_is_enough_for_one_call_at_a_time() {
-        let out = child("stack::tests::child_has_the_default_quota");
+        let out = child("backend::stack::tests::child_has_the_default_quota");
         println!("{}", String::from_utf8_lossy(&out.stdout));
         assert!(out.status.success(), "{out:?}");
     }
@@ -432,7 +404,7 @@ pub(crate) mod tests {
         use crate::{Cipher, SealedValue, StreamKey, StreamWriter};
         DEFAULT_QUOTA.store(true, std::sync::atomic::Ordering::SeqCst);
 
-        let page = || ShroudedBytes::new_with_policy(4096, LOCKED, |_| {});
+        let page = || ShroudedBytes::new_with_policy(4096, MEMORY, |_| {});
         let pages: Vec<_> = std::iter::from_fn(|| page().ok()).collect();
         println!("the default quota: {} pages of 4 kB", pages.len());
         drop(pages);
@@ -453,7 +425,7 @@ pub(crate) mod tests {
     #[cfg(target_os = "linux")]
     #[cfg(not(miri))]
     fn without_locked_memory_every_call_is_an_error() {
-        let out = child("stack::tests::child_may_lock_nothing");
+        let out = child("backend::stack::tests::child_may_lock_nothing");
         assert!(out.status.success(), "{out:?}");
     }
 
@@ -482,7 +454,7 @@ pub(crate) mod tests {
         // There is a stack from before, so these fail for what is new.
         needs_more_memory();
         assert!(value.is_same(&value.clone()).unwrap());
-        crate::bench::tests_forget_free_stacks();
+        crate::backend::bench::tests_forget_free_stacks();
         needs_more_memory();
         memory(value.is_same(&value.clone()).err());
         memory(value.sha256(b"").err());

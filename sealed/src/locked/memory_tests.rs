@@ -19,8 +19,8 @@ use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use sha2::{Digest, Sha512};
 use shrouded::{Expose, ExposeMut, Policy, ShroudedBytes};
 
-use crate::stack::tests::{child, BEFORE_THE_END};
-use crate::stack::LockedStack;
+use super::stack::tests::{child, BEFORE_THE_END};
+use super::stack::LockedStack;
 use crate::value::fill_random;
 use crate::value::tests::INPUTS;
 use crate::{Cipher, SealedValue, StreamKey, StreamWriter};
@@ -137,8 +137,16 @@ fn scan(pieces: &Pieces, buffer: &mut ShroudedBytes, stack: &mut LockedStack, fo
         // page may be left out, so then it reads up to the end of one page.
         let mut one_page = false;
         while at < region.end {
-            let to_page_end = (at + OVERLAP + 1).next_multiple_of(4096);
-            let next = if one_page { to_page_end } else { at + buffer.len() }.min(region.end);
+            // A 32-bit program can have memory at the end of all addresses.
+            let to_page_end = (at.saturating_add(OVERLAP + 1))
+                .checked_next_multiple_of(4096)
+                .unwrap_or(usize::MAX);
+            let next = if one_page {
+                to_page_end
+            } else {
+                at.saturating_add(buffer.len())
+            }
+            .min(region.end);
             let is_own = at < own + buffer.len() && own < next;
             let piece = &mut buffer[..next - at];
             if is_own {
@@ -345,7 +353,7 @@ fn check<R>(name: &str, secrets: &Secrets, expected: &[&str], call: impl FnOnce(
 /// Runs one of the scans in a process that does nothing else. Other tests
 /// would change the memory while it is read.
 fn alone(test: &str) {
-    let out = child(&format!("memory_tests::{test}"));
+    let out = child(&format!("backend::memory_tests::{test}"));
     println!("{}", String::from_utf8_lossy(&out.stdout));
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
@@ -500,7 +508,19 @@ mod system {
     use super::Region;
     use std::os::unix::fs::FileExt;
 
+    /// Where the kernel has address 0 of an emulated program, as QEMU was
+    /// told. QEMU passes the locks on to the kernel, and the files below
+    /// show the kernel's addresses. For a program that runs by itself, 0.
+    fn base() -> u64 {
+        std::env::var("QEMU_GUEST_BASE").map_or(0, |base| {
+            u64::from_str_radix(base.trim_start_matches("0x"), 16).unwrap()
+        })
+    }
+
     pub(super) fn regions() -> Vec<Region> {
+        let base = base();
+        // Leaves out the emulator's own memory. It has the registers.
+        let ours = |at: u64| usize::try_from(at.checked_sub(base)?).ok();
         let mut out: Vec<Region> = Vec::new();
         let mut readable = false;
         for line in std::fs::read_to_string("/proc/self/smaps").unwrap().lines() {
@@ -515,16 +535,18 @@ mod system {
                     out.last_mut().unwrap().locked = flags.contains(&"lo");
                 }
             } else if let Some((start, end)) = first.split_once('-') {
-                readable = words.next().unwrap().starts_with('r');
-                if readable {
-                    let hex = |text| usize::from_str_radix(text, 16).unwrap();
-                    let (start, end) = (hex(start), hex(end));
-                    out.push(Region {
-                        start,
-                        end,
-                        locked: false,
-                        about: line.to_owned(),
-                    });
+                let hex = |text| ours(u64::from_str_radix(text, 16).unwrap());
+                readable = false;
+                if let (Some(start), Some(end)) = (hex(start), hex(end)) {
+                    readable = words.next().unwrap().starts_with('r');
+                    if readable {
+                        out.push(Region {
+                            start,
+                            end,
+                            locked: false,
+                            about: line.to_owned(),
+                        });
+                    }
                 }
             }
         }
@@ -533,7 +555,7 @@ mod system {
 
     pub(super) fn read(at: usize, to: &mut [u8]) -> bool {
         let memory = std::fs::File::open("/proc/self/mem").unwrap();
-        memory.read_exact_at(to, at as u64).is_ok()
+        memory.read_exact_at(to, base() + at as u64).is_ok()
     }
 }
 

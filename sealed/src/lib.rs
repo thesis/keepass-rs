@@ -18,7 +18,13 @@
 //!   or yes and no  <------------------+-->  revealed value
 //! ```
 //!
+//! That is the full protection. WebAssembly and some other targets get less:
+//! see [the platforms](#platforms). [`PROTECTION`] says which one a build
+//! has.
+//!
 //! # What it protects against
+//!
+//! This is for the full protection.
 //!
 //! Anything that gets part of the process's ordinary memory: a page written
 //! to swap, a bug that leaks a piece of the heap or of a stack, a buffer
@@ -84,13 +90,31 @@
 //!
 //! # Platforms
 //!
-//! | | Works | While a call runs, an interruption |
+//! | | Protection | While a call runs, an interruption |
 //! |---|---|---|
-//! | Linux, x86-64 and ARM64 | yes | waits: signals are blocked |
-//! | macOS, ARM64 | yes | waits: signals are blocked |
-//! | macOS, x86-64 | yes, but no test runs there | waits: signals are blocked |
-//! | Windows, x86-64 | yes, see [the random generator](#what-the-systems-random-generator-keeps) | puts the registers on the locked stack |
-//! | WebAssembly and all others | builds; each call returns an error | |
+//! | Linux, x86-64, ARM64, 32-bit x86 and 32-bit ARM | full | waits: signals are blocked |
+//! | macOS, ARM64 | full | waits: signals are blocked |
+//! | macOS, x86-64 | full, but no test runs there | waits: signals are blocked |
+//! | Windows, x86-64 | full, see [the random generator](#what-the-systems-random-generator-keeps) | puts the registers on the locked stack |
+//! | Other Unix systems and Android, x86-64 and ARM64; Android, 32-bit x86 | full, but no test runs there | waits: signals are blocked |
+//! | WebAssembly, and all others | encrypted only | |
+//!
+//! The target decides this when a program is built. Nothing changes it when
+//! the program runs.
+//!
+//! **Encrypted only** means: values are encrypted in memory and opened one at
+//! a time. Keys and opened values are in ordinary memory, which can be
+//! written to swap, and the work on them is on the ordinary stack. This crate
+//! wipes both when it is done. The compiler, the processor or a WebAssembly
+//! engine can have copies elsewhere, and those stay.
+//!
+//! The tests for 32-bit ARM run in QEMU. It has the registers of a real
+//! processor and passes the locks on to a real kernel, so they show what the
+//! program does. They do not show what a kernel for such a processor does.
+//!
+//! 32-bit Windows is not in the first group because Windows runs such a
+//! program inside a 64-bit one, and can save its registers in that one's
+//! ordinary memory.
 //!
 //! Signals matter because a handler may run on an alternate stack, which is
 //! ordinary memory, and the kernel saves every register there first. On
@@ -108,19 +132,76 @@
 //!
 //! # Errors
 //!
-//! Every call that needs locked memory returns an error if it cannot have
-//! it. Nothing falls back to ordinary memory.
+//! With the full protection, every call that needs locked memory returns an
+//! error if it cannot have it. Nothing falls back to ordinary memory.
 
-mod bench;
-mod registers;
-mod stack;
+// The first list is every target with the full protection. The target alone
+// decides: nothing changes it when a program runs, and no feature does. ARM
+// on Android is not in it: `corosensei` 0.3.4 takes its Thumb code for ARM
+// code, and crashes.
+#[cfg_attr(
+    any(
+        all(
+            unix,
+            target_pointer_width = "64",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(windows, target_arch = "x86_64"),
+        all(any(target_os = "linux", target_os = "android"), target_arch = "x86"),
+        all(target_os = "linux", target_arch = "arm"),
+    ),
+    path = "locked/mod.rs"
+)]
+#[cfg_attr(
+    not(any(
+        all(
+            unix,
+            target_pointer_width = "64",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(windows, target_arch = "x86_64"),
+        all(any(target_os = "linux", target_os = "android"), target_arch = "x86"),
+        all(target_os = "linux", target_arch = "arm"),
+    )),
+    path = "portable.rs"
+)]
+mod backend;
 mod value;
 
-#[cfg(all(test, not(miri), any(target_os = "linux", target_os = "macos", windows)))]
-mod memory_tests;
+use std::mem::size_of;
 
 pub use shrouded::{ShroudError, ShroudedBytes, ShroudedString};
 pub use value::{Cipher, SealedValue, StreamKey, StreamWriter};
+
+/// What keeps a build's secrets out of ordinary memory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum Protection {
+    /// Keys and opened values are in locked memory only, and so is all work
+    /// on them.
+    Locked,
+    /// Values are encrypted in memory, and opened one at a time. Keys, opened
+    /// values and the work on them are in ordinary memory. This crate wipes
+    /// its own when it is done, and promises no more.
+    EncryptedOnly,
+}
+
+/// The protection that this build has. The target decides it.
+///
+/// A program that needs the full protection can refuse to build without it.
+/// This line is an error where the build has less:
+///
+/// ```
+/// const _: () = assert!(sealed_values::PROTECTION.is_locked());
+/// ```
+pub const PROTECTION: Protection = backend::PROTECTION;
+
+impl Protection {
+    /// Whether secrets are in locked memory only.
+    pub const fn is_locked(self) -> bool {
+        matches!(self, Protection::Locked)
+    }
+}
 
 /// Why a value could not be sealed or opened.
 #[derive(Debug, thiserror::Error)]
@@ -147,3 +228,38 @@ pub enum Error {
     #[error("signals could not be blocked")]
     Signals,
 }
+
+/// How work on secrets failed, in one byte.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Failed {
+    StreamEnd,
+    Random,
+    NotText,
+}
+
+const _: () = assert!(size_of::<Result<(), Failed>>() == 1);
+
+impl From<Failed> for Error {
+    fn from(failed: Failed) -> Self {
+        match failed {
+            Failed::StreamEnd => Error::StreamEnd,
+            Failed::Random => Error::Random,
+            Failed::NotText => Error::NotText,
+        }
+    }
+}
+
+/// The size of the stack for work on secrets, or of the part of the ordinary
+/// stack that is wiped after it. At least four times what any operation uses,
+/// which `no_operation_uses_a_quarter_of_its_stack` measures. A build without
+/// optimization needs more.
+///
+/// All of it is wiped after each call, which is most of what a call costs.
+const SIZE: usize = if cfg!(miri) {
+    // It does not switch to it.
+    4 << 10
+} else if cfg!(debug_assertions) {
+    128 << 10
+} else {
+    32 << 10
+};
