@@ -37,15 +37,11 @@ fork-only  tests/cancel_open.rs           stops an open at every step
 72         src/compression.rs             gunzip a megabyte at a time into a zeroizing buffer
 131        src/crypt/ciphers.rs           decrypt in place a megabyte at a time; wipe the inner stream key's hashes
 66         src/format/hmac_block_stream.rs  HMAC a block in pieces; refuse a short block header
-98         src/format/xml_db/mod.rs       parse through the cancellable reader; history versions with other UUIDs; deferred values
 
 ## Protected values
 
 fork-only  src/format/xml_db/deferred.rs  holds the decrypted values while serde reads the document
 fork-only  tests/no_plain_copies.rs       looks for protected values in the memory an open frees
-38         src/format/xml_db/protected.rs  put a token in place of each value; also the cancel check
-26         src/format/xml_db/entry.rs     a protected field takes its value; also history versions by their entry's ID
-11         src/format/xml_db/group.rs     pass the values on to the entries
 
 ## Header length checks
 
@@ -58,12 +54,11 @@ fork-only  tests/malformed_headers.rs     truncated and mutated headers give err
 ## Timestamps in jiff
 
 25         src/db/merge.rs                jiff DateTime in the merge code
-9          src/db/types/custom_data.rs    jiff DateTime
 9          src/db/types/icon.rs           jiff DateTime
 21         src/db/types/meta.rs           jiff DateTime
 9          src/db/types/mod.rs            jiff DateTime
 71         src/db/types/times.rs          jiff DateTime in Times and its helpers
-60         src/format/xml_db/meta.rs      jiff DateTime; a protected attachment takes its deferred value
+95         src/format/xml_db/meta.rs      jiff DateTime; free text and custom data read as written; a protected attachment takes its deferred value
 15         src/format/xml_db/times.rs     jiff DateTime
 131        src/format/xml_db/timestamp.rs   parse and format with jiff; refuse a Base64 timestamp under 8 bytes
 9          tests/merge_attachments.rs     jiff DateTime
@@ -77,10 +72,9 @@ fork-only  tests/resources/passwords.txt  the fixtures' passwords
 17         src/key/mod.rs                 unit tests read their passwords
 14         tests/broken_files.rs          passwords read from the file
 68         tests/common/mod.rs            the password reader and random test passwords; jiff
-11         tests/cross_tool.rs            passwords read from the file
 11         tests/empty_fields_preservation.rs  passwords read from the file
 25         tests/entry_tests.rs           passwords read from the file; jiff
-124        tests/file_read_tests.rs       passwords read from the file; tests for get_kdf_config
+173        tests/file_read_tests.rs       passwords read from the file; tests for get_kdf_config and custom data
 30         tests/kdbx41_features.rs       passwords read from the file; jiff
 22         tests/keepassxc_writer_compat_tests.rs  passwords read from the file
 10         tests/large_database_roundtrip_tests.rs  passwords read from the file
@@ -90,7 +84,14 @@ fork-only  tests/resources/passwords.txt  the fixtures' passwords
 
 ## Value round trips
 
-fork-only  tests/value_round_trips.rs     two values that do not read back as written
+fork-only  tests/value_round_trips.rs     values that must read back as they were written
+15         src/db/types/custom_data.rs    docs: a binary value reads back as text; also jiff DateTime
+25         src/format/xml_db/custom_serde.rs  cs_opt_text, which keeps text that is only spaces
+46         src/format/xml_db/entry.rs     keep whitespace and free text; also look a history version up by its entry's ID; a protected field takes its deferred value
+17         src/format/xml_db/group.rs     keep free text; pass the deferred values on to the entries
+193        src/format/xml_db/mod.rs       tests of whitespace values; also parse through the cancellable reader, and history versions with other UUIDs; deferred values
+162        src/format/xml_db/protected.rs mark values that are only whitespace; also consult the cancel check; put a token in place of each protected value
+141        tests/cross_tool.rs            whitespace to and from keepassxc-cli; also passwords read from the file
 
 ## Fork documentation and upstream tracking
 
