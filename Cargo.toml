@@ -34,7 +34,7 @@ totp = ["totp-lite", "url", "base32"]
 save_kdbx4 = []
 challenge_response = ["sha1", "dep:challenge_response"]
 _merge = []
-# A key to keep between opens and saves, and an open that can be stopped. Downstream fork addition.
+# Keeps protected values encrypted in memory. Downstream fork addition.
 sealed = ["dep:sealed-values", "dep:shrouded"]
 
 default = []
@@ -104,6 +104,10 @@ rand = "0.10"
 rustfmt = "0.10"
 tempfile = "3"
 test-with = { version = "0.17", default-features = false, features = ["executable"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# tests/refused_memory.rs lowers the limit on locked memory.
+libc = "0.2"
 
 # Browser-only deps: wasm32-unknown-unknown is the canonical browser target.
 # wasi-flavoured wasm32 targets (wasm32-wasip1, wasm32-wasip2) use their own

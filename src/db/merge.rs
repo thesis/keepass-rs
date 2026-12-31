@@ -88,6 +88,11 @@ pub enum MergeError {
     /// A group could not be moved to its merged location.
     #[error(transparent)]
     MoveGroupError(#[from] MoveGroupError),
+
+    /// A protected value could not be opened to compare it. The database can have a part of the changes.
+    #[cfg(feature = "sealed")]
+    #[error(transparent)]
+    Value(#[from] crate::db::ValueError),
 }
 
 /// Record of everything a merge changed, returned by [`Database::merge`].
@@ -104,12 +109,16 @@ impl Database {
     ///
     /// This function will use the UUIDs to detect what entries and groups are the same.
     pub fn merge(&mut self, other: &Database) -> Result<MergeLog, MergeError> {
+        #[cfg(feature = "sealed")]
+        let comparison = crate::sealed::Comparison::start();
         let mut log = MergeLog::default();
         merge_icons(self, other, &mut log)?;
         merge_groups(self, other, &mut log)?;
         merge_meta(self, other, &mut log);
         merge_deleted_objects(self, other, &mut log);
 
+        #[cfg(feature = "sealed")]
+        comparison.finish()?;
         Ok(log)
     }
 }
@@ -1165,6 +1174,8 @@ fn have_entry_contents_diverged(a: &Entry, b: &Entry) -> bool {
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
 mod merge_tests {
+    #[cfg(feature = "sealed")]
+    use crate::upstream_names::*;
     use uuid::uuid;
 
     use super::{MergeEventTarget, MergeEventType, MergeLog, MetaField};

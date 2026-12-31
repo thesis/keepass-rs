@@ -34,8 +34,11 @@ use crate::{
         hmac_block_stream::{get_hmac_block_key, BlockStreamError, HMAC_KEY_END},
     },
     key::DatabaseKeyError,
-    sealed::cancel::{wipe, Cancel, Cancelled, CHUNK},
-    variant::InnerCipher,
+    sealed::{
+        cancel::{wipe, Cancel, Cancelled, CHUNK},
+        InnerCipher,
+    },
+    variant::protected,
     TransformedKey,
 };
 
@@ -327,7 +330,7 @@ impl InnerHeader {
                     }
                     let copy = std::mem::take(&mut *copy);
                     attachments.push(if flags & 0x01 != 0 {
-                        Value::protected(copy)
+                        protected(copy)?
                     } else {
                         Value::unprotected(copy)
                     });

@@ -4,6 +4,7 @@ use crate::{
     db::{fields, Database, DatabaseFormatError, DatabaseOpenError, GroupId, Value},
     format::{get_slice, DatabaseVersion},
     key::{DatabaseKey, DatabaseKeyError},
+    variant::protected,
 };
 
 use byteorder::{ByteOrder, LittleEndian};
@@ -302,10 +303,7 @@ fn parse_entries(
 
             // Password
             0x0007 => {
-                parsing_fields.insert(
-                    String::from(fields::PASSWORD),
-                    Value::protected(from_utf8(field_value)),
-                );
+                parsing_fields.insert(String::from(fields::PASSWORD), protected(from_utf8(field_value))?);
             }
 
             // Additional
@@ -357,7 +355,7 @@ fn parse_entries(
                 entry.fields = parsing_fields.clone();
 
                 for (desc, data) in entry_attachments.drain() {
-                    entry.add_attachment(desc, Value::protected(data));
+                    entry.add_attachment(desc, protected(data)?);
                 }
 
                 parsing_fields.clear();

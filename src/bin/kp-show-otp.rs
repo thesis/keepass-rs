@@ -44,9 +44,11 @@ fn main() -> Result<()> {
     let db = Database::open(&mut source, key)?;
     let root = db.root();
 
-    let entry = root
-        .entry_by_name(args.entry.as_str())
-        .ok_or_else(|| anyhow::format_err!("No entry found"))?;
+    #[cfg(feature = "sealed")]
+    let entry = root.find_entry(args.entry.as_str())?;
+    #[cfg(not(feature = "sealed"))]
+    let entry = root.entry_by_name(args.entry.as_str());
+    let entry = entry.ok_or_else(|| anyhow::format_err!("No entry found"))?;
 
     let totp = entry.get_otp()?;
     println!("Token is {}", totp.value_now()?.code);

@@ -6,6 +6,8 @@ mod common;
 #[cfg(feature = "save_kdbx4")]
 #[allow(missing_docs, clippy::unwrap_used)]
 mod large_file_roundtrip_tests {
+    #[cfg(feature = "sealed")]
+    use crate::common::upstream_names::*;
     use std::fs::File;
 
     use keepass::{

@@ -110,6 +110,11 @@ pub enum TOTPError {
     #[error("Base32 decoding error")]
     Base32,
 
+    /// The entry's OTP record could not be opened
+    #[cfg(feature = "sealed")]
+    #[error(transparent)]
+    Value(#[from] crate::db::ValueError),
+
     /// No OTP record found in the entry
     #[error("No OTP record found")]
     NoRecord,
@@ -202,6 +207,7 @@ impl TOTP {
     }
 }
 
+#[cfg(not(feature = "sealed"))]
 impl Entry {
     /// Convenience method for getting a TOTP from this entry
     pub fn get_otp(&self) -> Result<TOTP, TOTPError> {
@@ -212,6 +218,8 @@ impl Entry {
 #[cfg(test)]
 mod kdbx4_otp_tests {
     use super::{TOTPAlgorithm, TOTPError, TOTP};
+    #[cfg(feature = "sealed")]
+    use crate::upstream_names::*;
     use crate::{db::Database, key::DatabaseKey};
     use std::{fs::File, path::Path};
 

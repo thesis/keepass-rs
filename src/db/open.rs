@@ -87,10 +87,11 @@ pub enum DatabaseOpenError {
     #[error(transparent)]
     Format(#[from] DatabaseFormatError),
 
-    /// Secure-memory allocation for the captured transformed key failed
+    /// A key or a protected value could not be sealed or opened. The usual reason is that the process
+    /// may not lock enough memory
     #[cfg(feature = "sealed")]
     #[error(transparent)]
-    SecureMemory(#[from] shrouded::ShroudError),
+    SecureMemory(#[from] crate::db::ValueError),
 
     /// The caller's `proceed` check returned false during a cancellable
     /// open, such as [`Database::open_with_transformed_key_cancellable`]

@@ -68,6 +68,8 @@ struct KDBX4InnerHeader {
 #[allow(clippy::unwrap_used)]
 mod kdbx4_tests {
     use super::*;
+    #[cfg(feature = "sealed")]
+    use crate::upstream_names::*;
 
     use crate::db::{fields, Value};
     use crate::format::kdbx4::dump::dump_kdbx4;

@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod common;
+#[cfg(feature = "sealed")]
+use common::upstream_names::*;
 
 use common::combo_by_label;
 use keepass::db::{Database, History, Value};

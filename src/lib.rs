@@ -16,11 +16,20 @@ mod key;
 mod sealed;
 #[cfg(test)]
 mod test_credentials;
+#[cfg(all(test, feature = "sealed"))]
+#[path = "../tests/common/upstream_names.rs"]
+mod upstream_names;
 mod variant;
+
+#[cfg(all(test, feature = "sealed"))]
+extern crate self as keepass;
 
 pub use self::db::Database;
 #[cfg(feature = "sealed")]
 pub use self::sealed::transformed_key::{CapturedKdf, TransformedKey};
+#[cfg(feature = "sealed")]
+#[doc(inline)]
+pub use sealed_values::{allow_ordinary_memory, protection, Protection, PROTECTION};
 
 pub use self::format::DatabaseVersion;
 

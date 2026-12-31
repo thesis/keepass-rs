@@ -4,6 +4,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 mod common;
+#[cfg(feature = "sealed")]
+use common::upstream_names::*;
 
 use std::fs::File;
 use std::io::Write as _;

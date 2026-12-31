@@ -79,4 +79,9 @@ pub enum CryptographyError {
     /// Errors related to the Argon2 key derivation function
     #[error(transparent)]
     Argon2(#[from] argon2::Error),
+
+    /// A protected value could not be opened or sealed
+    #[cfg(feature = "sealed")]
+    #[error(transparent)]
+    Value(#[from] crate::db::ValueError),
 }

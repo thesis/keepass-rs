@@ -6,6 +6,12 @@ use keepass::{
 use std::fs::File;
 
 #[allow(clippy::unwrap_used)]
+#[cfg(feature = "sealed")] // where these getters are for tests alone
+#[path = "../tests/common/upstream_names.rs"]
+mod upstream_names;
+#[cfg(feature = "sealed")]
+use upstream_names::*;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = Database::new();
 

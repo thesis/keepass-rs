@@ -77,10 +77,11 @@ pub enum DatabaseSaveError {
     #[error(transparent)]
     Random(#[from] getrandom::Error),
 
-    /// Secure-memory allocation for the captured transformed key failed
+    /// A key or a protected value could not be sealed or opened. The usual reason is that the process
+    /// may not lock enough memory
     #[cfg(feature = "sealed")]
     #[error(transparent)]
-    SecureMemory(#[from] shrouded::ShroudError),
+    SecureMemory(#[from] crate::db::ValueError),
 
     /// A reused KDF seed does not match the size the configured KDF expects
     #[cfg(feature = "sealed")]

@@ -3,6 +3,8 @@
 #![allow(missing_docs, clippy::expect_used, clippy::unwrap_used)]
 
 mod common;
+#[cfg(feature = "sealed")]
+use common::upstream_names::*;
 
 use common::combo_by_label;
 use jiff::SignedDuration;

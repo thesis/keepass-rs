@@ -384,3 +384,11 @@ pub fn save_then_open(db: &Database, key: DatabaseKey) -> Database {
     db.save(&mut buf, key.clone()).expect("Unable to save database");
     Database::open(&mut buf.as_slice(), key).expect("Unable to open database")
 }
+
+#[cfg(feature = "sealed")]
+#[path = "upstream_names.rs"]
+pub mod upstream_names;
+#[cfg(feature = "sealed")]
+use upstream_names::*;
+#[cfg(feature = "sealed")]
+pub mod taken_apart;

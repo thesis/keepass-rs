@@ -346,6 +346,8 @@ pub struct DeletedObject {
 #[allow(clippy::unwrap_used)]
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "sealed")]
+    use crate::upstream_names::*;
     use crate::variant::InnerCipher as Cipher;
 
     use super::*;
@@ -626,6 +628,8 @@ mod tests {
         </KeePassFile>"#;
         let mut cipher = crate::config::InnerCipherConfig::Plain.get_cipher(&[]).unwrap();
         let db = parse_xml(xml.as_bytes(), &[], &mut *cipher).unwrap();
+        #[cfg(feature = "sealed")]
+        let mut cipher = Box::new(crate::sealed::Protector(None));
         let kdbx = KeePassFile::db_to_xml(&db, &mut *cipher).unwrap();
         let xml = quick_xml::se::to_string_with_root("DeletedObjects", &kdbx.root.deleted_objects).unwrap();
         assert!(xml.contains("<DeletionTime>io8Y4g4AAAA=</DeletionTime>"));

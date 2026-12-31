@@ -131,6 +131,7 @@ impl Entry {
         self.icon.as_ref()
     }
 
+    #[cfg(not(feature = "sealed"))]
     /// Get a field by name, taking care of unprotecting Protected values automatically
     pub fn get(&self, key: &str) -> Option<&str> {
         self.fields.get(key).map(|v| v.as_str())
@@ -146,11 +147,15 @@ impl Entry {
         self.set(key, Value::unprotected(value));
     }
 
+    #[cfg(not(feature = "sealed"))]
     /// Set a field's protected value by name
     pub fn set_protected(&mut self, key: impl Into<String>, value: impl Into<String>) {
         self.set(key, Value::protected(value));
     }
+}
 
+#[cfg(not(feature = "sealed"))]
+impl Entry {
     /// Convenience method for getting the raw value of the 'otp' field
     pub fn get_raw_otp_value(&self) -> Option<&str> {
         self.get(fields::OTP)
@@ -748,6 +753,7 @@ impl EntryTrack<'_> {
         this.times.last_modification = Some(Times::now());
     }
 
+    #[cfg(not(feature = "sealed"))]
     /// Set a protected field value, tracking changes. See [crate::db::fields] for common field names.
     pub fn set_protected(&mut self, key: impl Into<String>, value: impl Into<String>) {
         let mut this = self.as_mut();
@@ -839,6 +845,8 @@ impl DerefMut for EntryTrack<'_> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[cfg(feature = "sealed")]
+    use crate::upstream_names::*;
 
     use super::EntryId;
     use crate::{

@@ -10,6 +10,12 @@
 use keepass::db::merge::{MergeError, MergeEvent, MergeEventTarget, MergeEventType, MergeLog};
 use keepass::db::{fields, Database};
 
+#[cfg(feature = "sealed")] // where these getters are for tests alone
+#[path = "../tests/common/upstream_names.rs"]
+mod upstream_names;
+#[cfg(feature = "sealed")]
+use upstream_names::*;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Start from a shared database and take a second copy to diverge from it.
     let mut destination = Database::new();

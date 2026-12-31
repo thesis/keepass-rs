@@ -1,5 +1,5 @@
-//! Reads and writes KDBX4 for the feature `sealed`: a caller can keep the key that the KDF makes, and
-//! can stop an open.
+//! Reads and writes KDBX4 for the feature `sealed`: protected values stay encrypted, a caller can keep
+//! the key that the KDF makes, and can stop an open.
 //!
 //! Downstream fork addition; see `FORK.md`. It takes the place of `decrypt_kdbx4`, `parse_kdbx4` and
 //! `dump_kdbx4` in parse.rs and dump.rs. The outer header is still read and written there.
@@ -11,8 +11,7 @@ use crate::{
     db::{Database, DatabaseFormatError, DatabaseOpenError, Value},
     format::{xml_db::deferred::parse_xml_cancellable, DatabaseVersion},
     key::DatabaseKey,
-    sealed::cancel::Cancel,
-    variant::InnerCipher,
+    sealed::{cancel::Cancel, read::refused_memory, InnerCipher},
     TransformedKey,
 };
 #[cfg(feature = "save_kdbx4")]
@@ -27,9 +26,14 @@ use crate::{
         },
         xml_db::deferred::to_xml,
     },
+    sealed::Protector,
 };
 #[cfg(feature = "save_kdbx4")]
-use {std::io::Write, zeroize::Zeroizing};
+use sealed_values::StreamWriter;
+#[cfg(feature = "save_kdbx4")]
+use shrouded::Expose as _;
+#[cfg(feature = "save_kdbx4")]
+use std::io::Write;
 
 /// Open, decrypt and parse a KeePass database from a source and key elements
 pub(crate) fn parse_kdbx4(data: &[u8], db_key: &DatabaseKey) -> Result<Database, DatabaseOpenError> {
@@ -158,6 +162,7 @@ impl<'a> Kdbx4File<'a> {
             key,
             cancel,
         )
+        .map_err(refused_memory)
     }
 
     fn config(self, inner_cipher_config: InnerCipherConfig) -> DatabaseConfig {
@@ -181,7 +186,8 @@ impl<'a> Kdbx4File<'a> {
             &mut *payload.inner_cipher,
             cancel,
         )
-        .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::Xml(e))))?;
+        .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::Xml(e))))
+        .map_err(refused_memory)?;
         payload.xml.wipe(cancel)?;
 
         db.config = config;
@@ -284,9 +290,8 @@ fn write_file(
     let mut outer_iv = vec![0; db.config.outer_cipher_config.get_iv_size()];
     getrandom::fill(&mut outer_iv)?;
 
-    let mut inner_key = Zeroizing::new(vec![0; db.config.inner_cipher_config.get_key_size()]);
-    getrandom::fill(&mut inner_key)?;
-    let mut inner_cipher = db.config.inner_cipher_config.get_cipher(&inner_key)?;
+    let inner_cipher = db.config.inner_cipher_config.cipher();
+    let mut inner_stream = inner_cipher.map(StreamWriter::new).transpose()?;
 
     // dump the outer header - need to buffer so that SHA256 can be computed
     let mut header_data = Vec::new();
@@ -314,18 +319,21 @@ fn write_file(
         .expect("HMAC key always correctly sized");
 
     // convert database to XML and header attachments
-    let xml = to_xml(db, &mut *inner_cipher)?;
+    let xml = to_xml(db, &mut Protector(inner_stream.as_mut()))?;
 
     // dump inner header into buffer
     let mut payload = Vec::new();
     payload.write_all(&[INNER_HEADER_RANDOM_STREAM_ID])?;
     payload.write_with_len(&db.config.inner_cipher_config.dump().to_le_bytes())?;
     payload.write_all(&[INNER_HEADER_RANDOM_STREAM_KEY])?;
-    payload.write_with_len(&inner_key)?;
+    match &inner_stream {
+        Some(stream) => payload.write_with_len(stream.inner_key().expose())?,
+        None => payload.write_with_len(&[0])?,
+    }
     for attachment in db.attachments_in_order() {
         let is_protected = u8::from(attachment.is_protected());
         payload.write_all(&[INNER_HEADER_BINARY_ATTACHMENTS])?;
-        payload.write_with_len(&[&[is_protected], &attachment.get()[..]].concat())?;
+        payload.write_with_len(&[&[is_protected], &attachment.reveal()?[..]].concat())?;
     }
     payload.write_all(&[INNER_HEADER_END])?;
     payload.write_with_len(&[])?;

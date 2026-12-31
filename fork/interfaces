@@ -20,14 +20,14 @@
 ## Transformed key and KDF seed reuse
 
 fork-only  tests/transformed_key.rs       open and save with a captured key
-28         Cargo.toml                     the feature `sealed`; the workspace that has `sealed` in it; jiff for chrono; test dependencies
-5          src/config.rs                  the size of a KDF seed, for the writer of the feature `sealed`
-21         src/db/open.rs                 names the readers through src/variant.rs; two errors of the feature `sealed`
-25         src/db/save.rs                 jiff DateTime; errors of the feature `sealed`
+32         Cargo.toml                     the feature `sealed`; the workspace that has `sealed` in it; jiff for chrono; test dependencies
+5          src/config.rs                  `get_cipher` for the inner stream is only for upstream's reader; the size of a KDF seed is shared
+22         src/db/open.rs                 names the readers through src/variant.rs; two errors of the feature `sealed`
+26         src/db/save.rs                 jiff DateTime; errors of the feature `sealed`
 8          src/format/kdbx4/dump.rs       the writer of the feature `sealed` takes the place of this one
-17         src/format/kdbx4/mod.rs        the feature `sealed` leaves some of this unused; test passwords read from a file
+19         src/format/kdbx4/mod.rs        the feature `sealed` leaves some of this unused; test passwords read from a file
 25         src/format/kdbx4/parse.rs      header length checks; the reader of the feature `sealed` takes the place of this one
-13         src/lib.rs                     the fork's modules and exports
+22         src/lib.rs                     the fork's modules and exports
 
 ## Cancellable open
 
@@ -54,45 +54,55 @@ fork-only  sealed/examples/trace/linux.rs       the tracer itself
 fork-only  sealed/tests/timing.rs                how long one password takes
 fork-only  sealed/tests/build/locked_only.rs     a program that builds only with the full protection
 fork-only  .github/workflows/sealed-values.yml  tests the crate on each system it supports
-5          src/crypt/mod.rs               the feature `sealed` leaves some ciphers unused
+7          examples/merge_databases.rs    with `sealed`, upstream's names for tests
+7          examples/open_database.rs      with `sealed`, upstream's names for tests
+7          examples/save_database.rs      with `sealed`, upstream's names for tests
+9          src/bin/kp-show-otp.rs         with `sealed`, an entry lookup by title returns a `Result`
+9          src/db/types/entry.rs          with `sealed`, the getters are in src/sealed/accessors.rs
+5          src/db/types/group.rs          with `sealed`, the lookup by title is in src/sealed/accessors.rs
+5          tests/attachment_history.rs    with `sealed`, upstream's names for tests
+5          tests/binary_pool.rs           with `sealed`, upstream's names for tests
+5          tests/spec_round_trip.rs       with `sealed`, upstream's names for tests
+fork-only  tests/refused_memory.rs        refused memory is an error
+7          src/crypt/mod.rs               an error of the feature `sealed`
 
 ## Header length checks
 
 fork-only  tests/malformed_headers.rs     truncated and mutated headers give errors
-81         src/format/kdb.rs              refuse short numbers and excess padding; KDF parameters without a key
-42         src/format/kdbx3.rs            refuse short header fields; KDF parameters without a key
-10         src/format/mod.rs              get_slice, a bounds-checked slice that cannot overflow
+90         src/format/kdb.rs              refuse short numbers and excess padding; KDF parameters without a key; seals passwords and attachments
+42         src/format/kdbx3.rs            refuse short header fields; KDF parameters without a key; protected values stay encrypted
+10         src/format/mod.rs              get_slice, a bounds-checked slice that cannot overflow; an error
 28         src/format/variant_dictionary.rs refuse short values
 
 ## Timestamps in jiff
 
-22         src/db/merge.rs                jiff DateTime in the merge code
+35         src/db/merge.rs                jiff DateTime in the merge code; an error if a value cannot be compared; tests
 5          src/db/types/icon.rs           jiff DateTime
 18         src/db/types/meta.rs           jiff DateTime
-5          src/db/types/mod.rs            jiff DateTime
+14         src/db/types/mod.rs            jiff DateTime; picks the value type
 71         src/db/types/times.rs          jiff DateTime in Times and its helpers
-96         src/format/xml_db/meta.rs      jiff DateTime; free text and custom data read as written; a protected attachment takes its deferred value
+96         src/format/xml_db/meta.rs      jiff DateTime; free text and custom data read as written; a protected attachment takes its deferred value; a protected attachment stays sealed
 11         src/format/xml_db/times.rs     jiff DateTime
 131        src/format/xml_db/timestamp.rs parse and format with jiff; refuse a Base64 timestamp under 8 bytes
-5          tests/merge_attachments.rs     jiff DateTime
+7          tests/merge_attachments.rs     jiff DateTime; with `sealed`, upstream's names for tests
 
 ## Test credentials read from a file
 
 fork-only  src/test_credentials.rs        reads fixture passwords for the unit tests
 fork-only  tests/resources/passwords.txt  the fixtures' passwords
-21         src/db/mod.rs                  unit tests read their passwords
-7          src/db/otp.rs                  unit tests read their passwords
+29         src/db/mod.rs                  unit tests read their passwords; the example reads and sets a protected value
+16         src/db/otp.rs                  unit tests read their passwords; an OTP record that cannot be opened is an error
 14         src/key/mod.rs                 unit tests read their passwords
 10         tests/broken_files.rs          passwords read from the file
-68         tests/common/mod.rs            the password reader and random test passwords; jiff
-7          tests/empty_fields_preservation.rs passwords read from the file
-22         tests/entry_tests.rs           passwords read from the file; jiff
-77         tests/file_read_tests.rs       passwords read from the file; tests for get_kdf_config and custom data
-28         tests/kdbx41_features.rs       passwords read from the file; jiff
+76         tests/common/mod.rs            the password reader and random test passwords; jiff; with `sealed`, upstream's names for tests
+9          tests/empty_fields_preservation.rs passwords read from the file; with `sealed`, upstream's names for tests
+25         tests/entry_tests.rs           passwords read from the file; jiff; with `sealed`, upstream's names for tests
+80         tests/file_read_tests.rs       passwords read from the file; tests for get_kdf_config and custom data; with `sealed`, upstream's names for tests
+30         tests/kdbx41_features.rs       passwords read from the file; jiff; with `sealed`, upstream's names for tests
 19         tests/keepassxc_writer_compat_tests.rs passwords read from the file
-6          tests/large_database_roundtrip_tests.rs passwords read from the file
-7          tests/ordering_tests.rs        passwords read from the file
-20         tests/tag_serialization.rs     passwords read from the file
+8          tests/large_database_roundtrip_tests.rs passwords read from the file; with `sealed`, upstream's names for tests
+9          tests/ordering_tests.rs        passwords read from the file; with `sealed`, upstream's names for tests
+22         tests/tag_serialization.rs     passwords read from the file; with `sealed`, upstream's names for tests
 11         tests/wasm_open_database.rs    passwords read from the file
 
 ## Value round trips
@@ -100,11 +110,11 @@ fork-only  tests/resources/passwords.txt  the fixtures' passwords
 fork-only  tests/value_round_trips.rs     values that must read back as they were written
 11         src/db/types/custom_data.rs    docs: a binary value reads back as text; also jiff DateTime
 22         src/format/xml_db/custom_serde.rs cs_opt_text, which keeps text that is only spaces
-46         src/format/xml_db/entry.rs     keep whitespace and free text; also look a history version up by its entry's ID; a protected field takes its deferred value
-18         src/format/xml_db/group.rs     keep free text; pass the deferred values on to the entries
-181        src/format/xml_db/mod.rs       tests of whitespace values, and of history versions with other UUIDs; with `sealed`, src/format/xml_db/deferred.rs parses and writes
+57         src/format/xml_db/entry.rs     keep whitespace and free text; also look a history version up by its entry's ID; a protected field takes its deferred value; takes and writes sealed values
+18         src/format/xml_db/group.rs     keep free text; pass the deferred values on to the entries; errors of sealed values
+185        src/format/xml_db/mod.rs       tests of whitespace values, and of history versions with other UUIDs; with `sealed`, src/format/xml_db/deferred.rs parses and writes
 147        src/format/xml_db/protected.rs mark values that are only whitespace; also consult the cancel check; put a token in place of each protected value
-141        tests/cross_tool.rs            whitespace to and from keepassxc-cli; also passwords read from the file
+143        tests/cross_tool.rs            whitespace to and from keepassxc-cli; also passwords read from the file; with `sealed`, upstream's names for tests
 
 ## Fork documentation and upstream tracking
 
@@ -120,10 +130,16 @@ fork-only  .github/workflows/upstream-merge.yml tries a merge of upstream every 
 
 fork-only  src/format/kdbx4/payload.rs    decrypts and takes apart a payload in cancellable megabyte steps
 fork-only  src/format/kdbx4/sealed.rs     the KDBX4 reader and writer
+fork-only  src/sealed/accessors.rs        the getters of entries and groups, with names of their own
 fork-only  src/sealed/cancel.rs           the cancel check, the reader the XML parse uses, the chunked wipe
 fork-only  src/sealed/database.rs         open_capturing_key, open_with_transformed_key, its cancellable form, save_capturing_key, get_kdf_config
-fork-only  src/sealed/mod.rs              the list of these modules
+fork-only  src/sealed/mod.rs              what the parsers and the writer use of `sealed-values`
+fork-only  src/sealed/read.rs             refused memory in an error of any depth
+fork-only  src/sealed/revealed.rs         a value that is open
 fork-only  src/sealed/transformed_key.rs  TransformedKey and CapturedKdf
+fork-only  src/sealed/value.rs            Value, with protected values encrypted
 fork-only  src/sealed/zeroed.rs           does not compile if a cipher or a hash keeps its key
 fork-only  src/variant.rs                 the names that differ between the two builds
+fork-only  tests/common/taken_apart.rs    takes a KDBX4 file apart, for tests of memory
+fork-only  tests/common/upstream_names.rs upstream's names, so that upstream's tests run with the feature
 fork-only  tests/fixtures_read.rs         KDF parameters and custom data of the fixtures

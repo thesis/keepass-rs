@@ -9,6 +9,8 @@ mod common;
     clippy::unwrap_used
 )]
 mod file_read_tests {
+    #[cfg(feature = "sealed")]
+    use crate::common::upstream_names::*;
     use keepass::{
         config::DatabaseVersion,
         db::{CustomDataValue, Database, DatabaseOpenError, GroupRef},

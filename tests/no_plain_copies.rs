@@ -5,8 +5,6 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::{Cell, RefCell},
-    collections::HashMap,
-    convert::TryInto,
     hint::black_box,
 };
 
@@ -15,13 +13,15 @@ use chacha20::{
     cipher::{KeyIvInit, StreamCipher},
     ChaCha20,
 };
-use hmac::{Hmac, KeyInit, Mac};
 use keepass::{
     config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
     db::fields,
     Database, DatabaseKey, TransformedKey,
 };
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha512};
+
+mod common;
+use common::taken_apart::{inner_stream_key, Sealed};
 
 thread_local! {
     static RECORDING: Cell<bool> = const { Cell::new(false) };
@@ -106,79 +106,6 @@ fn save(db: &Database, key: &DatabaseKey) -> (Vec<u8>, TransformedKey) {
     (file, captured.into_parts().0)
 }
 
-/// A KDBX4 file taken apart, with ChaCha20 as its outer cipher.
-struct Sealed {
-    /// The outer header, its hash and its HMAC.
-    head: Vec<u8>,
-    master_key: Vec<u8>,
-    iv: Vec<u8>,
-    hmac_key: Vec<u8>,
-}
-
-impl Sealed {
-    /// Returns the decrypted payload too, as the file has it: perhaps compressed.
-    fn open(file: &[u8], transformed: &TransformedKey) -> (Self, Vec<u8>) {
-        let mut fields = HashMap::new();
-        let mut at = 12;
-        loop {
-            let len = u32::from_le_bytes(file[at + 1..at + 5].try_into().unwrap()) as usize;
-            fields.insert(file[at], &file[at + 5..at + 5 + len]);
-            let end = file[at] == 0;
-            at += 5 + len;
-            if end {
-                break;
-            }
-        }
-        let (seed, iv) = (fields[&4], fields[&7]);
-        let master_key = Sha256::digest([seed, transformed.as_bytes()].concat());
-        let sealed = Sealed {
-            head: file[..at + 64].to_vec(),
-            master_key: master_key.to_vec(),
-            iv: iv.to_vec(),
-            hmac_key: Sha512::digest([seed, transformed.as_bytes(), &[1]].concat()).to_vec(),
-        };
-
-        let mut payload = Vec::new();
-        at += 64;
-        while at < file.len() {
-            let len = u32::from_le_bytes(file[at + 32..at + 36].try_into().unwrap()) as usize;
-            payload.extend_from_slice(&file[at + 36..at + 36 + len]);
-            at += 36 + len;
-        }
-        sealed.outer_cipher().apply_keystream(&mut payload);
-        (sealed, payload)
-    }
-
-    fn outer_cipher(&self) -> ChaCha20 {
-        ChaCha20::new_from_slices(&self.master_key, &self.iv).unwrap()
-    }
-
-    /// The file with another payload.
-    fn seal(&self, mut payload: Vec<u8>) -> Vec<u8> {
-        self.outer_cipher().apply_keystream(&mut payload);
-        let mut file = self.head.clone();
-        for (index, block) in [(0u64, &payload[..]), (1, &[])] {
-            let index = index.to_le_bytes();
-            let len = (block.len() as u32).to_le_bytes();
-            let key = Sha512::digest([&index[..], &self.hmac_key].concat());
-            let mut hmac = <Hmac<Sha256> as KeyInit>::new_from_slice(&key).unwrap();
-            hmac.update(&[&index[..], &len, block].concat());
-            file.extend_from_slice(&hmac.finalize().into_bytes());
-            file.extend_from_slice(&len);
-            file.extend_from_slice(block);
-        }
-        file
-    }
-}
-
-/// The inner stream key in a decompressed payload, which starts with the stream's ID.
-fn inner_stream_key(payload: &[u8]) -> &[u8] {
-    assert_eq!(payload[..5], [1, 4, 0, 0, 0]);
-    assert_eq!(payload[9], 2);
-    let len = u32::from_le_bytes(payload[10..14].try_into().unwrap()) as usize;
-    &payload[14..14 + len]
-}
-
 /// What the protected values start with.
 const CANARY: &str = "canary-protected-value";
 
@@ -211,9 +138,9 @@ fn opening_leaves_no_copy_of_a_protected_value() {
             for n in 0..20 {
                 let mut root = db.root_mut();
                 let mut entry = root.add_entry();
-                entry.edit(|e| e.set_protected(fields::PASSWORD, format!("{}{}", CANARY, n)));
-                entry.edit_tracking(|e| e.set_protected(fields::PASSWORD, format!("{} {}", CANARY, n)));
-                entry.edit(|e| e.set_protected("Custom", format!("{}-{}", CANARY, n)));
+                entry.edit(|e| e.protect(fields::PASSWORD, format!("{}{}", CANARY, n)).unwrap());
+                entry.edit_tracking(|e| e.protect(fields::PASSWORD, format!("{} {}", CANARY, n)).unwrap());
+                entry.edit(|e| e.protect("Custom", format!("{}-{}", CANARY, n)).unwrap());
             }
             let key = new_key();
             let (file, transformed) = save(&db, &key);
@@ -231,7 +158,7 @@ fn opening_leaves_no_copy_of_a_protected_value() {
 fn cancellable_open_leaves_no_copy_of_the_document() {
     let mut db = database(InnerCipherConfig::ChaCha20, CompressionConfig::None);
     db.root_mut().add_entry().edit(|e| {
-        e.set_protected(fields::PASSWORD, "p".repeat(23));
+        e.protect(fields::PASSWORD, "p".repeat(23)).unwrap();
         e.set_unprotected(fields::NOTES, "note ".repeat(1520));
     });
     let key = new_key();
@@ -251,7 +178,7 @@ fn opening_leaves_no_copy_of_the_inner_stream_key() {
         let mut db = database(inner.clone(), CompressionConfig::None);
         db.root_mut()
             .add_entry()
-            .edit(|e| e.set_protected(fields::PASSWORD, CANARY));
+            .edit(|e| e.protect(fields::PASSWORD, CANARY).unwrap());
         let key = new_key();
         let (file, transformed) = save(&db, &key);
         let (_, payload) = Sealed::open(&file, &transformed);
@@ -290,7 +217,7 @@ fn opening_leaves_no_copy_of_a_protected_xml_attachment() {
     let opened = Database::open(&mut &file[..], key.clone()).unwrap();
     let data = &opened.iter_all_attachments().next().unwrap().data;
     assert!(data.is_protected());
-    assert_eq!(data.get(), CANARY.as_bytes());
+    assert_eq!(&*data.reveal().unwrap(), CANARY.as_bytes());
 
     for (open, freed) in freed_by_opens(&file, &key, &transformed) {
         assert_no_canary(&freed, open);

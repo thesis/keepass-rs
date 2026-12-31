@@ -166,6 +166,7 @@ pub enum InnerCipherConfig {
 }
 
 impl InnerCipherConfig {
+    #[cfg(not(feature = "sealed"))]
     pub(crate) fn get_cipher(
         &self,
         protected_stream_key: &[u8],

@@ -181,6 +181,16 @@ impl Entry {
 
         let mut string_fields = Vec::with_capacity(db.fields.len());
         for (k, v) in &db.fields {
+            #[cfg(feature = "sealed")]
+            let value = StringValue {
+                protected: v.is_protected(),
+                whitespace_base64: false,
+                value: Some(match v {
+                    crate::db::Value::Protected(value) => inner_encryptor.protect(value)?,
+                    crate::db::Value::Unprotected(value) => value.clone(),
+                }),
+            };
+            #[cfg(not(feature = "sealed"))]
             let value = if v.is_protected() {
                 let encrypted = inner_encryptor.encrypt(v.get().as_bytes())?;
                 let encoded = base64_engine::STANDARD.encode(&encrypted);
