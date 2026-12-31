@@ -1,0 +1,250 @@
+---
+name: Sealed values
+
+# The `sealed` crate makes promises about memory that depend on the
+# processor and the system, so its tests run on each one it supports.
+on:
+  pull_request:
+    paths:
+      - sealed/**
+      - .github/workflows/sealed-values.yml
+
+permissions:
+  contents: read
+
+env:
+  # Replaces the flags in .cargo/config.toml, so this builds for any
+  # processor, as a release does. One step below builds for this one alone.
+  RUSTFLAGS: -D warnings -A deprecated
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      # What one system shows is worth having when another fails.
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-latest
+          - windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      # What a test shows holds for the processors that ran it.
+      - name: name the processor
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) lscpu ;;
+            macOS) sysctl machdep.cpu hw.optional ;;
+            Windows) powershell -c "(Get-CimInstance Win32_Processor).Name" ;;
+          esac
+
+      # The tests print how much stack each operation uses, and what a scan
+      # of memory found.
+      - name: run the tests without optimization
+        run: cargo test -p sealed-values -- --nocapture
+
+      - name: run the tests with optimization
+        run: cargo test -p sealed-values --release -- --nocapture
+
+      - name: look at memory after every instruction
+        if: runner.os == 'Linux'
+        run: cargo run -p sealed-values --release --example trace
+
+      # Another processor, other instructions: AVX-512 where there is any.
+      - name: do both again in a build for this processor
+        if: runner.os == 'Linux'
+        env:
+          RUSTFLAGS: -D warnings -A deprecated -C target-cpu=native
+        run: |
+          cargo test -p sealed-values --release -- --nocapture
+          cargo run -p sealed-values --release --example trace
+
+      - name: measure how long one password takes
+        run: cargo test -p sealed-values --release --test timing -- --ignored --nocapture
+
+      # Last, so that a new lint does not hide what the tests show.
+      - name: run clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p sealed-values --all-targets
+
+  # An x86-64 processor runs these by itself, so they show as much as the
+  # tests above.
+  x86:
+    name: Test on 32-bit x86
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_TARGET: i686-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: i686-unknown-linux-musl
+      - name: name the processor
+        run: lscpu
+      - name: run the tests without optimization
+        run: cargo test -p sealed-values -- --nocapture
+      - name: run the tests with optimization
+        run: cargo test -p sealed-values --release -- --nocapture
+      - name: look at memory after every instruction
+        run: cargo run -p sealed-values --release --example trace
+      - name: measure how long one password takes
+        run: cargo test -p sealed-values --release --test timing -- --ignored --nocapture
+      - name: run clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p sealed-values --all-targets
+
+  # In the image that `cross` uses for the tests of `keepass`. Its QEMU has
+  # the registers of an ARM processor, and passes locks on to the kernel.
+  armv7:
+    name: Test on ARMv7 in QEMU
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Not CARGO_BUILD_TARGET, as that would build `cross` for it too.
+      TARGET: armv7-unknown-linux-musleabihf
+      # The tests start themselves again, and look for the memory of the
+      # program inside that of QEMU.
+      SEALED_VALUES_EMULATOR: qemu-arm
+      QEMU_GUEST_BASE: "0x100000000000"
+      CROSS_CONTAINER_OPTS: >-
+        --env SEALED_VALUES_EMULATOR --env QEMU_GUEST_BASE --ulimit memlock=8388608
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: armv7-unknown-linux-musleabihf
+      - name: install cross
+        run: cargo install cross --version 0.2.5 --locked
+      - name: run the tests without optimization
+        run: cross test --target "$TARGET" -p sealed-values -- --nocapture
+      - name: run the tests with optimization
+        run: cross test --target "$TARGET" -p sealed-values --release -- --nocapture
+      - name: measure how long one password takes
+        run: cross test --target "$TARGET" -p sealed-values --release --test timing -- --ignored --nocapture
+      - name: run clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p sealed-values --all-targets --target "$TARGET"
+
+  wasm32:
+    name: Test on WebAssembly
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - name: install wasm-pack
+        run: cargo install wasm-pack --version 0.15.2 --locked
+      - name: run the tests without optimization
+        run: wasm-pack test --node sealed
+      - name: run the tests with optimization
+        run: wasm-pack test --node sealed --release
+      - name: measure how long one password takes
+        run: wasm-pack test --node sealed --release --test timing -- --nocapture
+
+      # A program can refuse to build where there is no locked memory.
+      - name: check that a program that needs the full protection does not build
+        run: |
+          cp sealed/tests/build/locked_only.rs sealed/examples/
+          if cargo check -p sealed-values --example locked_only --target wasm32-unknown-unknown 2> said; then
+            echo "it built"
+            exit 1
+          fi
+          cat said
+          grep -q "this target has no locked memory for secrets" said
+          rm sealed/examples/locked_only.rs
+
+      - name: run clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p sealed-values --lib --tests --target wasm32-unknown-unknown
+
+  other-builds:
+    name: Other builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+          targets: >-
+            wasm32-wasip1,
+            i586-unknown-linux-musl,
+            arm-unknown-linux-gnueabi,
+            thumbv7neon-unknown-linux-gnueabihf,
+            armv7-linux-androideabi,
+            aarch64-pc-windows-msvc,
+            i686-pc-windows-msvc,
+            riscv64gc-unknown-linux-gnu
+
+      - name: check the format
+        run: cargo fmt -p sealed-values --check
+
+      - name: build for targets that no test runs on
+        run: |
+          cp sealed/tests/build/locked_only.rs sealed/examples/
+          for target in arm-unknown-linux-gnueabi i586-unknown-linux-musl thumbv7neon-unknown-linux-gnueabihf; do
+            cargo build -p sealed-values --lib --target "$target"
+            cargo check -p sealed-values --example locked_only --target "$target"
+          done
+          for target in wasm32-wasip1 armv7-linux-androideabi aarch64-pc-windows-msvc i686-pc-windows-msvc riscv64gc-unknown-linux-gnu; do
+            cargo build -p sealed-values --lib --target "$target"
+          done
+
+      - name: build the documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc -p sealed-values --no-deps --document-private-items
+
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - name: build with the oldest Rust it supports
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+        run: |
+          rm -f Cargo.lock
+          cargo +1.89.0 check -p sealed-values
+
+  miri:
+    name: Miri
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+
+      # Miri runs no assembly, so it checks all but the switch of stacks and
+      # the clearing of registers.
+      - name: run the tests in Miri
+        run: cargo miri test -p sealed-values --lib

@@ -58,6 +58,7 @@ fork-only  sealed/tests/timing.rs                how long one password takes
 fork-only  sealed/tests/build/locked_only.rs     a program that builds only with the full protection
 fork-only  sealed/examples/trace.rs             looks at memory after every instruction
 fork-only  sealed/examples/trace/linux.rs       the tracer itself
+fork-only  .github/workflows/sealed-values.yml  tests the crate on each system it supports
 
 ## Header length checks
 
