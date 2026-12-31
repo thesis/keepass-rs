@@ -289,7 +289,8 @@ after use. The crate's documentation has the list, and says what this
 protects against.
 
 The crate has all the fork's unsafe code outside tests. Its tests look for
-secrets in the process's own memory. `keepass` does not use it yet.
+secrets in the process's own memory, and on Linux an example looks at memory
+after every instruction. `keepass` does not use it yet.
 
 ## Timestamps: jiff, not chrono
 
