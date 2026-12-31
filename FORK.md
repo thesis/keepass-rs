@@ -473,8 +473,9 @@ with bad HMACs, get the same answer. The table `INTENDED` has the few errors
 that differ, each with its reason.
 
 `fuzz/` has targets for cargo-fuzz. They give the same file to `sealed-values`
-and to upstream's reader, and compare what the two return. `cargo test
---release` there does the same on made-up input, without a fuzzer.
+and to upstream's reader, and compare what the two return. One target writes a
+file with the crate for both to read. `cargo test --release` there does the
+same on made-up input, without a fuzzer.
 
 One difference is upstream's fault, and the comparison allows it: after a
 Twofish file, upstream's reader leaves the padding of the cipher at the end of

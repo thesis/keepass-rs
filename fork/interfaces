@@ -65,6 +65,7 @@ fork-only  fuzz/Cargo.toml                      the fuzz targets, with upstream'
 fork-only  fuzz/src/lib.rs                      builds files from any input and compares what two readers make of them
 fork-only  fuzz/fuzz_targets/read_blocks.rs     a file with changed blocks
 fork-only  fuzz/fuzz_targets/read_payload.rs    a file with any contents
+fork-only  fuzz/fuzz_targets/write_read.rs      a new file, which both readers read
 fork-only  .github/workflows/sealed-values.yml  tests the crate on each system it supports
 7          examples/merge_databases.rs    with `sealed`, upstream's names for tests
 7          examples/open_database.rs      with `sealed`, upstream's names for tests

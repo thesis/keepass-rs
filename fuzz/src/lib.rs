@@ -17,9 +17,10 @@ use cbc::cipher::{BlockModeEncrypt, KeyIvInit};
 use chacha20::cipher::StreamCipher;
 use hmac::{Hmac, KeyInit, Mac};
 use keepass_upstream::config::{CompressionConfig, DatabaseConfig, KdfConfig, OuterCipherConfig};
-use keepass_upstream::db::fields;
+use keepass_upstream::db::{fields, Value};
 use keepass_upstream::{Database, DatabaseKey};
-use sealed_values::{Attachment, Encoding, Error, FileKeys, OuterCipher, Payload, SealedValue};
+use sealed_values::{Attachment, Cipher, Encoding, Error, FileKeys, NewAttachment, OuterCipher};
+use sealed_values::{Payload, PayloadWriter, SealedValue};
 use sha2::{Digest, Sha256, Sha512};
 use shrouded::Expose;
 
@@ -376,6 +377,124 @@ pub fn read_blocks(input: &[u8]) {
     }
 }
 
+/// Writes a file, and reads it with the old reader and the new one.
+///
+/// The first byte says what kind of file it is, the second which stream
+/// cipher it has and how many attachments. Each attachment starts with three
+/// bytes: whether it is protected, and its length. What is left is the
+/// password of an entry.
+pub fn write_read(input: &[u8]) {
+    let [kind, how, rest @ ..] = input else { return };
+    let template = template(*kind);
+    let stream = match how % 3 {
+        0 => None,
+        1 => Some(Cipher::Salsa20),
+        _ => Some(Cipher::ChaCha20),
+    };
+    let mut rest = rest;
+    let mut attachments = Vec::new();
+    for _ in 0..how / 3 % 8 {
+        let [protected, a, b, after @ ..] = rest else {
+            break;
+        };
+        let len = usize::from(u16::from_le_bytes([*a, *b]));
+        // Up to a megabyte or so, from few bytes of input.
+        let some = after.len().min(len % 64);
+        let (pattern, after) = after.split_at(some);
+        let times = (len / 64 * 32).checked_div(some).map_or(0, |n| n + 1);
+        attachments.push((protected % 2 == 1, pattern.repeat(times)));
+        rest = after;
+    }
+    let password = String::from_utf8_lossy(rest);
+
+    let mut writer = PayloadWriter::new(&template.transformed, template.cipher, stream).unwrap();
+    let value = SealedValue::seal(password.as_bytes()).unwrap();
+    let encrypted = match writer.stream() {
+        Some(stream) => stream.append(&value).unwrap(),
+        None => password.as_bytes().to_vec(),
+    };
+    let refs: String = (0..attachments.len())
+        .map(|i| format!("<Binary><Key>{i}</Key><Value Ref=\"{i}\"/></Binary>"))
+        .collect();
+    let xml = format!(
+        "<?xml version=\"1.0\"?><KeePassFile><Meta></Meta><Root><Group>\
+         <UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>n</Name><Entry>\
+         <UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>\
+         <String><Key>Password</Key><Value Protected=\"True\">{}</Value></String>\
+         {refs}</Entry></Group></Root></KeePassFile>",
+        base64(&encrypted)
+    );
+
+    let mut header = template.header.clone();
+    let (fields, _) = header_fields(&header);
+    for (kind, range) in fields {
+        match kind {
+            SEED => header[range].copy_from_slice(writer.seed()),
+            IV => header[range].copy_from_slice(writer.iv()),
+            _ => {}
+        }
+    }
+    let mac = writer.header_mac(&header).unwrap();
+    let sealed: Vec<_> = attachments
+        .iter()
+        .map(|(protected, bytes)| protected.then(|| SealedValue::seal(bytes).unwrap()))
+        .collect();
+    let new: Vec<_> = sealed
+        .iter()
+        .zip(&attachments)
+        .map(|(sealed, (_, bytes))| match sealed {
+            Some(value) => NewAttachment::Sealed(value),
+            None => NewAttachment::Plain(bytes),
+        })
+        .collect();
+    let blocks = writer.write(template.gzip, &new, xml.as_bytes()).unwrap();
+
+    let mut file = header.clone();
+    file.extend(Sha256::digest(&header));
+    file.extend(mac);
+    file.extend(&blocks);
+    assert!(same_xml(template, &old_xml(&file).unwrap(), xml.as_bytes()));
+    let old = Database::open(&mut &file[..], database_key()).unwrap();
+    let entry = old.iter_all_entries().next().unwrap();
+    assert_eq!(entry.attachments_named().count(), attachments.len());
+    for (i, (protected, bytes)) in attachments.iter().enumerate() {
+        let old = entry.attachment_by_name(&i.to_string()).unwrap();
+        assert_eq!(old.is_protected(), *protected);
+        assert!(old.get() == bytes, "attachment {i} differs");
+    }
+    let old = entry.fields.get(fields::PASSWORD).map(Value::get);
+    // The old reader leaves out a field with no text.
+    assert!(
+        old.map_or("", |s| s.as_str()) == password,
+        "the protected value differs"
+    );
+
+    let new = Template {
+        cipher: template.cipher,
+        gzip: template.gzip,
+        header,
+        transformed: template.transformed,
+    };
+    let data = new.keys().read_blocks(&blocks, &|| true).unwrap();
+    assert!(*new_payload(&new, &data).unwrap().xml == xml.as_bytes());
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for three in bytes.chunks(3) {
+        let bits = three.iter().fold(0u32, |bits, b| bits << 8 | u32::from(*b)) << (8 * (3 - three.len()));
+        for i in 0..4 {
+            out.push(if i <= three.len() {
+                char::from(LETTERS[(bits >> (18 - 6 * i)) as usize & 63])
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,6 +624,15 @@ mod tests {
         for _ in 0..6000 {
             let len = numbers.next() % 900;
             read_blocks(&numbers.bytes(len));
+        }
+    }
+
+    #[test]
+    fn both_readers_read_what_is_written() {
+        let mut numbers = Numbers(3);
+        for _ in 0..1500 {
+            let len = numbers.next() % 500;
+            write_read(&numbers.bytes(len));
         }
     }
 }
