@@ -21,7 +21,7 @@
 
 fork-only  src/transformed_key.rs         TransformedKey and CapturedKdf, held in shrouded memory
 fork-only  tests/transformed_key.rs       open and save with a captured key
-32         Cargo.toml                     shrouded dependency; zeroize features of the inner ciphers and hashes; also jiff for chrono, rand as a dev-dependency
+32         Cargo.toml                     shrouded dependency; the workspace that has `sealed` in it; zeroize features of the inner ciphers and hashes; also jiff for chrono, rand as a dev-dependency
 17         src/config.rs                  a KDF seed drawn apart from the KDF, so a save can reuse one
 131        src/db/open.rs                 open_capturing_key, open_with_transformed_key, its cancellable form, get_kdf_config
 88         src/db/save.rs                 save_capturing_key and the save that reuses a captured seed
@@ -42,6 +42,20 @@ fork-only  tests/cancel_open.rs           stops an open at every step
 
 fork-only  src/format/xml_db/deferred.rs  holds the decrypted values while serde reads the document
 fork-only  tests/no_plain_copies.rs       looks for protected values in the memory an open frees
+
+## Sealed values
+
+fork-only  sealed/Cargo.toml                    the crate that keeps secrets encrypted in memory
+fork-only  sealed/src/lib.rs                    what it promises on each platform, and its errors
+fork-only  sealed/src/value.rs                  encrypted values, their keys, the key stream of a new file
+fork-only  sealed/src/portable.rs               for targets without locked memory: encrypts, and wipes after each call
+fork-only  sealed/src/locked/mod.rs             the full protection: all work in locked memory
+fork-only  sealed/src/locked/bench.rs           the few locked stacks that calls share
+fork-only  sealed/src/locked/stack.rs           runs a call on a locked stack and wipes it
+fork-only  sealed/src/locked/registers.rs       clears the registers after a call
+fork-only  sealed/src/locked/memory_tests.rs    looks for secrets in the process's own memory
+fork-only  sealed/tests/timing.rs                how long one password takes
+fork-only  sealed/tests/build/locked_only.rs     a program that builds only with the full protection
 
 ## Header length checks
 

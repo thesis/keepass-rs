@@ -23,6 +23,10 @@ include = [
   "LICENSE",
 ]
 
+# A command run here without `-p` or `--workspace` leaves `sealed` out.
+[workspace]
+members = ["sealed"]
+
 [features]
 utilities = ["anyhow", "clap", "rpassword", "serialization", "totp"]
 serialization = ["serde_json"]

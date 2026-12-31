@@ -278,6 +278,19 @@ What still leaves copies in freed memory:
   it, not encrypted, so that payload is as good as the values in it.
   The buffers that decompress an attachment are plain too.
 
+## Sealed values
+
+`sealed/` is a crate of its own, `sealed-values`. It keeps a secret
+encrypted in ordinary memory and does all work on it in locked memory: the
+key, the state of the cipher and the opened value are never outside it.
+WebAssembly and a few other targets cannot do that. There the values are
+still encrypted, but keys and opened values are in ordinary memory, wiped
+after use. The crate's documentation has the list, and says what this
+protects against.
+
+The crate has all the fork's unsafe code outside tests. Its tests look for
+secrets in the process's own memory. `keepass` does not use it yet.
+
 ## Timestamps: jiff, not chrono
 
 Every public timestamp is a `jiff::civil::DateTime` here, where upstream
