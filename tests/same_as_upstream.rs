@@ -1,10 +1,11 @@
-//! Compares the values of the feature `sealed` with upstream's, which are still in
-//! `src/db/types/value.rs` and which the package `keepass-upstream` builds without the feature.
+//! Compares the values, and the KDBX4 reader, of the feature `sealed` with upstream's, which are still in
+//! `src/db/types/value.rs` and `src/format/kdbx4/` and which the package `keepass-upstream` builds
+//! without the feature.
 //!
-//! A change that upstream makes to its values does not reach `src/sealed/value.rs` or
-//! `src/format/xml_db/deferred.rs` by itself. If a file here shows the difference, one of these tests
-//! fails after the merge.
-#![cfg(all(feature = "sealed", not(target_arch = "wasm32")))]
+//! A change that upstream makes to those does not reach `src/sealed/value.rs`,
+//! `src/format/kdbx4/sealed.rs`, `src/format/xml_db/deferred.rs` or the crate `sealed-values` by itself.
+//! If a file here shows the difference, one of these tests fails after the merge.
+#![cfg(all(feature = "sealed", feature = "save_kdbx4", not(target_arch = "wasm32")))]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -16,9 +17,35 @@ mod common;
 
 use std::{collections::BTreeMap, fs};
 
+use common::taken_apart::Sealed;
 use keepass as new;
-use keepass::db::Value;
+use keepass::{
+    config::{CompressionConfig, InnerCipherConfig, OuterCipherConfig},
+    db::{CustomDataItem, CustomDataValue, Value},
+};
 use keepass_upstream as old;
+
+/// Every way in which the two readers differ on purpose, for a file that neither may open: a part of
+/// upstream's error and of ours, as `Debug` shows them, and why.
+///
+/// The challenge-response file is not compared, for a reason that [`fixtures`] gives.
+const INTENDED: &[(&str, &str, &str)] = &[
+    (
+        "InnerHeader(",
+        "InnerHeader(Invalid)",
+        "`sealed-values` has one error for a damaged inner header",
+    ),
+    (
+        "Io(",
+        "invalid gzip stream",
+        "`sealed-values` has one error for gzip data that is damaged or cut off",
+    ),
+    (
+        "corrupt gzip stream",
+        "InnerHeader(",
+        "`sealed-values` reads the inner header as it decompresses, before the checksum at the end",
+    ),
+];
 
 /// What two databases have to agree on.
 #[derive(PartialEq, Eq, Clone)]
@@ -125,8 +152,17 @@ macro_rules! package {
             }
         }
 
-        pub fn open(file: &[u8], key: &super::Key) -> $package::Database {
-            $package::Database::parse(file, self::key(key)).unwrap()
+        /// `None` in place of an error stands for a panic.
+        pub fn open(file: &[u8], key: &super::Key) -> Result<$package::Database, Option<String>> {
+            std::panic::catch_unwind(|| $package::Database::parse(file, self::key(key)))
+                .map_err(|_| None)?
+                .map_err(|error| Some(format!("{error:?}")))
+        }
+
+        pub fn save(db: &$package::Database, key: &super::Key) -> Vec<u8> {
+            let mut file = Vec::new();
+            db.save(&mut file, self::key(key)).unwrap();
+            file
         }
 
         /// Changes every entry in each way that takes or makes a protected value, and returns what was
@@ -244,6 +280,15 @@ struct Key {
     key_file: Option<Vec<u8>>,
 }
 
+impl Key {
+    fn password(password: &str) -> Self {
+        Key {
+            password: Some(password.to_string()),
+            key_file: None,
+        }
+    }
+}
+
 fn resource(name: &str) -> Vec<u8> {
     fs::read(format!("{}/tests/resources/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
 }
@@ -290,6 +335,115 @@ fn fixtures() -> Vec<(String, Vec<u8>, Key)> {
     out
 }
 
+/// A database that has everything a file can hold, for one choice of ciphers and KDF.
+fn everything(combo: &common::Combo) -> new::Database {
+    let mut db = combo.rich_database();
+    let text = |value: &str| CustomDataItem {
+        value: Some(CustomDataValue::String(value.to_string())),
+        last_modification_time: jiff::civil::date(2020, 2, 29).at(1, 2, 3, 0).into(),
+    };
+    db.meta.default_username = Some("Zoë <&> \"x\"".to_string());
+    db.meta.maintenance_history_days = Some(30);
+    db.meta.history_max_items = Some(-1);
+    db.meta.settings_changed = Some(jiff::civil::date(1999, 12, 31).at(0, 0, 0, 0));
+    db.meta.custom_data.insert("first".to_string(), text("1000"));
+    db.meta.custom_data.insert("second".to_string(), text(" a\nb "));
+    db.deleted_objects.insert(
+        uuid::Uuid::from_u128(7),
+        Some(jiff::civil::date(2001, 1, 1).at(0, 0, 0, 0)),
+    );
+    db.deleted_objects.insert(
+        uuid::Uuid::from_u128(8),
+        Some(jiff::civil::date(2002, 1, 1).at(0, 0, 0, 0)),
+    );
+
+    let mut root = db.root_mut();
+    let mut outer = root.add_group();
+    outer.name = "outer".to_string();
+    outer.notes = Some("two\nlines".to_string());
+    outer.custom_data.insert("in a group".to_string(), text("x"));
+    let mut inner = outer.add_group();
+    inner.name = "inner".to_string();
+    inner.set_icon_builtin(48);
+    let mut entry = inner.add_entry();
+    entry.override_url = Some("cmd://x".to_string());
+    entry.foreground_color = Some("#102030".parse().unwrap());
+    entry.tags = vec!["b".to_string(), "a".to_string()];
+    entry.autotype = Some(new::db::AutoType {
+        enabled: true,
+        default_sequence: Some("{PASSWORD}{ENTER}".to_string()),
+        data_transfer_obfuscation: Default::default(),
+        associations: vec![new::db::AutoTypeAssociation {
+            window: "a*".to_string(),
+            sequence: "{USERNAME}".to_string(),
+        }],
+    });
+    for (n, value) in ["", " ", "\r\n\t", "<b>&amp;", "\u{fffd}\u{1f511}é", "]]>"]
+        .iter()
+        .enumerate()
+    {
+        entry.protect(format!("protected {n}"), *value).unwrap();
+        entry.set_unprotected(format!("plain {n}"), *value);
+    }
+    entry.protect("long", "0123456789abcdef".repeat(300)).unwrap();
+    // Longer than one of the parts that attachments are encrypted and written in. Tests are built without
+    // optimization, so two of the choices have to do.
+    let has_long = [
+        "aes256+gz+inner-chacha20+aeskdf",
+        "chacha20+none+inner-salsa20+aeskdf",
+    ];
+    let long = if has_long.contains(&combo.label) {
+        1_100_000
+    } else {
+        5_000
+    };
+    let long: Vec<_> = (0..long).map(|n: u32| (n.wrapping_mul(31) >> 5) as u8).collect();
+    entry.add_attachment("long", Value::seal(long).unwrap());
+    entry.add_attachment("empty", Value::seal(vec![]).unwrap());
+    entry.add_attachment("empty and plain", Value::unprotected(vec![]));
+    for n in 0..3 {
+        entry.edit_tracking(|entry| {
+            entry.protect("Password", format!("past {n}")).unwrap();
+            entry.set_unprotected("Title", format!("title {n}"));
+        });
+    }
+    // After the edits: an icon in memory does not list the past versions that have it.
+    entry.set_icon_custom_new(vec![1, 2, 3, 4]);
+    db
+}
+
+fn choices() -> Vec<common::Combo> {
+    let mut combos = common::round_trip_combos();
+    let mut plain = common::fast_combo();
+    plain.label = "inner-plain";
+    plain.inner_cipher = InnerCipherConfig::Plain;
+    combos.push(plain);
+    combos
+}
+
+fn combo_key(combo: &common::Combo) -> Key {
+    match &combo.master_key {
+        common::MasterKey::Password(password) => Key::password(password),
+        common::MasterKey::Keyfile(file) => Key {
+            password: None,
+            key_file: Some(file.to_bytes()),
+        },
+        common::MasterKey::PasswordAndKeyfile(password, file) => Key {
+            password: Some(password.to_string()),
+            key_file: Some(file.to_bytes()),
+        },
+    }
+}
+
+/// Opens `file` with both readers and returns what they found, which has to be the same.
+fn open_with_both(file: &[u8], key: &Key, what: &str) -> (new::Database, old::Database) {
+    let ours = ours::open(file, key).unwrap_or_else(|error| panic!("{}, our reader: {:?}", what, error));
+    let upstreams =
+        upstreams::open(file, key).unwrap_or_else(|error| panic!("{}, upstream's: {:?}", what, error));
+    ours::contents(&ours).assert_same(&upstreams::contents(&upstreams), what);
+    (ours, upstreams)
+}
+
 #[test]
 fn values_are_the_same_as_upstreams() {
     let fixtures = fixtures();
@@ -298,8 +452,7 @@ fn values_are_the_same_as_upstreams() {
         let same = |a: &new::Database, b: &old::Database, what: &str| {
             ours::contents(a).assert_same(&upstreams::contents(b), &format!("{name} {what}"));
         };
-        let (mut ours, mut upstreams) = (ours::open(file, key), upstreams::open(file, key));
-        same(&ours, &upstreams, "as opened");
+        let (mut ours, mut upstreams) = open_with_both(file, key, name);
         #[cfg(feature = "_merge")]
         let (mut merged, mut upstreams_merged) = (ours.clone(), upstreams.clone());
 
@@ -325,5 +478,162 @@ fn values_are_the_same_as_upstreams() {
             }
             merged.assert_same(&theirs, &format!("{name} merged"));
         }
+    }
+}
+
+#[test]
+fn every_choice_of_ciphers_opens_the_same() {
+    std::thread::scope(|scope| {
+        for combos in choices().chunks(6) {
+            let combos = combos.to_vec();
+            scope.spawn(move || {
+                for combo in combos {
+                    let key = combo_key(&combo);
+                    let db = everything(&combo);
+                    let (read, upstreams) = open_with_both(&ours::save(&db, &key), &key, combo.label);
+                    ours::contents(&db).assert_same(&ours::contents(&read), combo.label);
+                    open_with_both(&upstreams::save(&upstreams, &key), &key, combo.label);
+                }
+            });
+        }
+    });
+}
+
+/// What both readers say about a file, which has to be the same or in [`INTENDED`]. Returns true if
+/// they opened it.
+fn same_answer(file: &[u8], key: &Key, what: &str, unlike: &mut BTreeMap<String, usize>) -> bool {
+    let (ours, upstreams) = (ours::open(file, key), upstreams::open(file, key));
+    match (ours, upstreams) {
+        (Ok(ours), Ok(upstreams)) => {
+            ours::contents(&ours).assert_same(&upstreams::contents(&upstreams), what);
+            return true;
+        }
+        (Err(Some(ours)), Err(upstreams)) => {
+            let upstreams = upstreams.unwrap_or_else(|| "panic".to_string());
+            let intended =
+                |(theirs, our, _): &(&str, &str, &str)| upstreams.contains(theirs) && ours.contains(our);
+            if ours != upstreams && !INTENDED.iter().any(intended) {
+                *unlike.entry(format!("{upstreams} | {ours}")).or_default() += 1;
+            }
+        }
+        (Err(None), _) => panic!("{}: our reader panics", what),
+        (ours, upstreams) => panic!("{what}: ours {:?}, upstream's {:?}", ours.err(), upstreams.err()),
+    }
+    false
+}
+
+fn assert_no_difference(unlike: BTreeMap<String, usize>) {
+    assert!(unlike.is_empty(), "upstream's error | ours: {:#?}", unlike);
+}
+
+/// A small file with a protected value, an attachment and history.
+fn small(outer: OuterCipherConfig, compression: CompressionConfig) -> (new::Database, Key) {
+    let mut combo = common::fast_combo();
+    combo.outer_cipher = outer;
+    combo.compression = compression;
+    let mut db = combo.minimal_database();
+    let mut root = db.root_mut();
+    let mut entry = root.add_entry();
+    entry.protect("Password", "opened by both").unwrap();
+    entry.add_attachment("a", Value::seal(b"attachment".to_vec()).unwrap());
+    entry.edit_tracking(|entry| entry.protect("Password", "again").unwrap());
+    (db, combo_key(&combo))
+}
+
+/// Runs `check` on every number below `count`, on a few threads, and returns the differences it noted.
+fn for_each(count: usize, check: impl Fn(usize, &mut BTreeMap<String, usize>) + Sync) {
+    let mut all = BTreeMap::new();
+    std::thread::scope(|scope| {
+        let check = &check;
+        let threads: Vec<_> = (0..4)
+            .map(|first| {
+                scope.spawn(move || {
+                    let mut unlike = BTreeMap::new();
+                    (first..count).step_by(4).for_each(|n| check(n, &mut unlike));
+                    unlike
+                })
+            })
+            .collect();
+        for thread in threads {
+            for (difference, times) in thread.join().unwrap() {
+                *all.entry(difference).or_default() += times;
+            }
+        }
+    });
+    assert_no_difference(all);
+}
+
+/// Cut off or changed at each place, and with a wrong key. The MACs find nearly all of it.
+#[test]
+fn a_damaged_file_gets_the_same_answer() {
+    let mut unlike = BTreeMap::new();
+    for (name, file, key) in fixtures() {
+        let wrong = Key {
+            password: Some("wrong".to_string()),
+            ..key
+        };
+        assert!(!same_answer(&file, &wrong, &name, &mut unlike));
+    }
+    for (n, outer) in [
+        OuterCipherConfig::AES256,
+        OuterCipherConfig::Twofish,
+        OuterCipherConfig::ChaCha20,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (db, key) = small(outer.clone(), CompressionConfig::GZip);
+        let file = ours::save(&db, &key);
+        let rounds = file
+            .windows(8)
+            .position(|part| part == 8u64.to_le_bytes())
+            .unwrap();
+        let rounds = rounds..rounds + 8;
+        let longer = [&file[..], b"more"].concat();
+        same_answer(&longer, &key, "longer", &mut unlike);
+        // Each cipher gets a third of the places.
+        for_each(file.len() / 3, |at, unlike| {
+            let at = 3 * at + n;
+            same_answer(
+                &file[..at],
+                &key,
+                &format!("cut at {at} of {}", file.len()),
+                unlike,
+            );
+            // Another version, or another number of rounds, which can keep a reader busy for days if it does
+            // not check the hash of the header first.
+            if at < 12 || rounds.contains(&at) {
+                return;
+            }
+            let mut damaged = file.clone();
+            damaged[at] ^= 1 << (at / 3 % 8);
+            same_answer(&damaged, &key, &format!("changed at {at}"), unlike);
+        });
+    }
+    assert_no_difference(unlike);
+}
+
+/// Damage under good MACs: what a broken writer, or one with the key, could put in a file.
+#[test]
+fn a_damaged_payload_gets_the_same_answer() {
+    for compression in [CompressionConfig::None, CompressionConfig::GZip] {
+        let (db, key) = small(OuterCipherConfig::ChaCha20, compression.clone());
+        let file = ours::save(&db, &key);
+        let db_key = new::DatabaseKey::new().with_password(key.password.as_deref().unwrap());
+        let (_, transformed) = new::Database::open_capturing_key(&mut &file[..], db_key).unwrap();
+        let (sealed, payload) = Sealed::open(&file, &transformed.unwrap());
+        assert!(same_answer(
+            &sealed.seal(payload.clone()),
+            &key,
+            "whole",
+            &mut BTreeMap::new()
+        ));
+        for_each(payload.len(), |at, unlike| {
+            let cut = sealed.seal(payload[..at].to_vec());
+            same_answer(&cut, &key, &format!("cut at {at} of {}", payload.len()), unlike);
+            let mut damaged = payload.clone();
+            damaged[at] ^= 1 << (at % 8);
+            same_answer(&sealed.seal(damaged), &key, &format!("changed at {at}"), unlike);
+        });
     }
 }

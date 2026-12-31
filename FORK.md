@@ -466,8 +466,11 @@ process's own memory, and on Linux looks at memory after every instruction.
 
 `tests/same_as_upstream.rs` runs the build with the feature and the one
 without it side by side, in one test program. Every KDBX4 file in
-`tests/resources` has the same values in both, and the same changes and merges
-give the same values.
+`tests/resources` has the same contents in both, and the same changes and
+merges give the same values. So do files made with each choice of ciphers, KDF
+and key file. Files that are cut off or changed at any place, with good and
+with bad HMACs, get the same answer. The table `INTENDED` has the few errors
+that differ, each with its reason.
 
 `fuzz/` has targets for cargo-fuzz. They give the same file to `sealed-values`
 and to upstream's reader, and compare what the two return. `cargo test
