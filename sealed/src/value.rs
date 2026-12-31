@@ -758,7 +758,8 @@ pub(crate) mod tests {
     #[test]
     #[cfg(not(any(miri, target_arch = "wasm32")))]
     fn no_operation_uses_a_third_of_its_stack() {
-        use crate::{backend::DEEPEST, SIZE};
+        use crate::keys::tests::{SEED, TRANSFORMED};
+        use crate::{backend::DEEPEST, FileKeys, SIZE};
         let mut most = 0;
         let mut measure = |name: &str, work: &mut dyn FnMut()| {
             DEEPEST.set(0);
@@ -791,6 +792,27 @@ pub(crate) mod tests {
             measure("reveal from file", &mut || drop(read.reveal().unwrap()));
             let mut writer = StreamWriter::new(cipher).unwrap();
             measure("append", &mut || drop(writer.append(&read).unwrap()));
+        }
+        let mut keys = None;
+        measure("keys of a file", &mut || {
+            keys = Some(FileKeys::new(SEED, TRANSFORMED).unwrap())
+        });
+        let keys = keys.unwrap();
+        measure("check_header", &mut || {
+            assert!(!keys.check_header(&plain, &[0; 32]).unwrap())
+        });
+        measure("read_blocks", &mut || {
+            let block = [&[0; 32][..], &[5, 0, 0, 0], b"block"].concat();
+            let result = keys.read_blocks(&block, &|| true);
+            assert!(matches!(result, Err(Error::BlockMac(0))))
+        });
+        for cipher in crate::read::tests::CIPHERS {
+            for gzip in [false, true] {
+                let (encoding, data) = crate::read::tests::sample_file(cipher, gzip);
+                measure(&format!("read {cipher:?} {gzip}"), &mut || {
+                    drop(keys.read_payload(encoding, &data, &|| true).unwrap())
+                });
+            }
         }
         println!("the most is {most} of {SIZE}");
         // A processor with wider instructions can fail this, as the ciphers

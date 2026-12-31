@@ -10,14 +10,21 @@ publish = false
 [dependencies]
 # The `zeroize` features are for `keepass` too, which uses the same crates and
 # leaves them as upstream has them.
+aes = "0.9"
+cbc = "0.2"
 chacha20 = { version = "0.10", features = ["zeroize"] }
 cipher = { version = "0.5", features = ["zeroize"] }
+crc32fast = "1.5"
 getrandom = "0.4"
+hmac = "0.13"
+# What `flate2` decompresses with.
+miniz_oxide = { version = "0.9", default-features = false }
 salsa20 = { version = "0.11", features = ["zeroize"] }
 sha2 = { version = "0.11", features = ["zeroize"] }
 # 0.2.3 is the first release whose strict policy checks every protection.
 shrouded = "0.2.3"
 thiserror = "2"
+twofish = "0.8"
 zeroize = "1.9"
 
 # Runs a call on a stack the caller supplies. Without its default features
@@ -32,6 +39,10 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+cbc = { version = "0.2", features = ["alloc", "block-padding"] }
+flate2 = "1"
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
 js-sys = "0.3"
