@@ -132,15 +132,34 @@
 //! more with `SetProcessWorkingSetSize`. This crate does not ask. One call at
 //! a time fits.
 //!
+//! # Files
+//!
+//! [`FileKeys`] has the keys of a KDBX4 file. It checks and reads one:
+//!
+//! ```text
+//!   file --> check_header --> read_blocks --> read_payload --> Payload
+//!                             checks MACs     decrypts,         XML,
+//!                                             decompresses      attachments,
+//!                                                               StreamKey
+//! ```
+//!
+//! The inner key and the attachments that the file marks as protected go from
+//! one encryption to the other in locked memory. The XML comes out as it is:
+//! its protected values are still encrypted under the inner key. The other
+//! parts of the XML, such as titles, are not secrets to this crate.
+//!
 //! # How much locked memory it needs
 //!
 //! Built with optimization, a call uses a stack of 32 kB, and up to four are
 //! kept for the next calls. If memory is refused, those that are free are
-//! given up first. Each key takes a page more, and so does each opened value,
-//! or several if it is long.
+//! given up first. To read a compressed file takes about 60 kB more, for its
+//! keys and for the last 32 kB of what was decompressed, which the
+//! decompressor refers to. So 128 kB are enough for one file at a time.
 //!
 //! 64 kB is the limit for a process on Linux before 5.16, and in some
-//! containers. `ulimit -l` shows the limit.
+//! containers. That is enough to read a file that is not compressed. Reading a
+//! compressed file returns [`Error::Memory`], or takes ordinary memory after
+//! [`allow_ordinary_memory`]. `ulimit -l` shows the limit.
 //!
 //! # Errors
 //!
@@ -179,14 +198,17 @@
     path = "portable.rs"
 )]
 mod backend;
+mod kept;
+mod keys;
+mod read;
 mod value;
 
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use shrouded::Policy;
-
-pub use shrouded::{ShroudError, ShroudedBytes, ShroudedString};
+pub use keys::FileKeys;
+pub use read::{Attachment, Encoding, OuterCipher, Payload};
+pub use shrouded::{Policy, ShroudError, ShroudedBytes, ShroudedString};
 pub use value::{Cipher, SealedValue, StreamKey, StreamWriter};
 
 /// What keeps a build's secrets out of ordinary memory.
@@ -245,6 +267,30 @@ pub enum Error {
     /// The signals of this thread could not be blocked.
     #[error("signals could not be blocked")]
     Signals,
+    /// The caller said to stop.
+    #[error("cancelled")]
+    Cancelled,
+    /// The blocks of a file end in the middle of one.
+    #[error("the file ends in the middle of a block")]
+    Truncated,
+    /// The block with this number was changed, or is not from this file.
+    #[error("block {0} does not match its MAC")]
+    BlockMac(u64),
+    /// The file's cipher takes an IV of another length.
+    #[error("the IV has the wrong length")]
+    Iv,
+    /// The last block of the contents does not end as it should.
+    #[error("the encrypted data does not end as it should")]
+    Padding,
+    /// The contents are not a whole gzip stream.
+    #[error("the compressed data is corrupt")]
+    Gzip,
+    /// The inner header is not whole, or has a field that is not known.
+    #[error("the inner header is corrupt")]
+    InnerHeader,
+    /// The protected values are encrypted with a cipher that is not known.
+    #[error("unknown inner cipher {0}")]
+    InnerCipher(u32),
 }
 
 /// Whether a call may use ordinary memory when it cannot have locked memory.
@@ -312,13 +358,20 @@ fn note_ordinary_memory() {
     USED.store(true, Ordering::Relaxed);
 }
 
-/// Memory for a secret.
+/// Memory for a secret of the caller's own, by the rules of this crate.
 ///
 /// `new` makes it with the policy it is given, and must not put the secret in
 /// yet. It is called again if it fails: after this crate has given up the
 /// locked stacks that nobody uses, and then, after [`allow_ordinary_memory`],
 /// with a policy that allows ordinary memory.
-fn secret_memory<T>(new: impl Fn(Policy) -> Result<T, ShroudError>) -> Result<T, ShroudError> {
+///
+/// ```
+/// use sealed_values::{secret_memory, ShroudedBytes};
+///
+/// let empty = secret_memory(|policy| ShroudedBytes::new_with_policy(32, policy, |_| {}))?;
+/// # Ok::<(), sealed_values::ShroudError>(())
+/// ```
+pub fn secret_memory<T>(new: impl Fn(Policy) -> Result<T, ShroudError>) -> Result<T, ShroudError> {
     let ask = || {
         #[cfg(test)]
         refusal::refuse()?;
@@ -346,6 +399,9 @@ enum Failed {
     StreamEnd,
     Random,
     NotText,
+    Padding,
+    Gzip,
+    InnerHeader,
 }
 
 const _: () = assert!(size_of::<Result<(), Failed>>() == 1);
@@ -356,6 +412,9 @@ impl From<Failed> for Error {
             Failed::StreamEnd => Error::StreamEnd,
             Failed::Random => Error::Random,
             Failed::NotText => Error::NotText,
+            Failed::Padding => Error::Padding,
+            Failed::Gzip => Error::Gzip,
+            Failed::InnerHeader => Error::InnerHeader,
         }
     }
 }
@@ -364,6 +423,11 @@ impl From<Failed> for Error {
 /// stack that is wiped after it. At least three times what any operation uses,
 /// which `no_operation_uses_a_third_of_its_stack` measures. A build without
 /// optimization needs more.
+///
+/// The most is what AES-256 takes to decrypt with AVX-512. The highest seen is
+/// 10,184 bytes, on Windows with a Xeon Platinum 8573C. The cipher does 64
+/// blocks at a time there, and copies all of them more than once. Without
+/// AVX-512 the most is about 5 kB on Windows, and 3 kB on Linux.
 ///
 /// All of it is wiped after each call, which is most of what a call costs.
 const SIZE: usize = if cfg!(miri) {

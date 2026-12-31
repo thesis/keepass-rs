@@ -461,7 +461,15 @@ pub(crate) mod tests {
         text.sha256(b"").unwrap();
         let mut writer = StreamWriter::new(Cipher::ChaCha20).unwrap();
         writer.append(&text).unwrap();
-        println!("each operation works in it");
+        // Each of these has a page.
+        drop((file, writer));
+
+        // The stack of a build without optimization is four times as large. With
+        // the 50 kB that decompression needs it is over the quota, so there this
+        // shows only that a file without compression can be read.
+        let gzip = !cfg!(debug_assertions);
+        read_a_file(gzip).unwrap();
+        println!("each operation works in it, compression: {gzip}");
 
         // With every page of the quota in use, and no stack to give up.
         crate::backend::make_room();
@@ -471,7 +479,7 @@ pub(crate) mod tests {
         allow_ordinary_memory();
         text.reveal().unwrap();
         assert_eq!(protection(), Protection::EncryptedOnly);
-        use_a_value().unwrap();
+        read_a_file(true).unwrap();
         drop(pages);
     }
 
@@ -506,6 +514,41 @@ pub(crate) mod tests {
         assert_eq!(protection(), Protection::Locked);
     }
 
+    /// For one file at a time, 128 kB in a build with optimization, and 64 kB
+    /// for a file without compression.
+    #[test]
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn a_file_needs_little_locked_memory() {
+        for name in ["child_may_lock_128_kb", "child_may_lock_64_kb"] {
+            let out = child(&format!("backend::stack::tests::{name}"));
+            assert!(out.status.success(), "{out:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[ignore = "a child of the test above"]
+    fn child_may_lock_128_kb() {
+        may_lock(4 * SIZE);
+        read_a_file(true).unwrap();
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[ignore = "a child of the test above"]
+    fn child_may_lock_64_kb() {
+        may_lock(SIZE + (32 << 10));
+        read_a_file(false).unwrap();
+        assert!(matches!(read_a_file(true), Err(Error::Memory(_))));
+        assert_eq!(protection(), Protection::Locked);
+
+        allow_ordinary_memory();
+        read_a_file(false).unwrap();
+        assert_eq!(protection(), Protection::Locked, "it did not need less");
+        read_a_file(true).unwrap();
+        assert_eq!(protection(), Protection::EncryptedOnly);
+    }
+
     /// Limits how much memory this process may lock.
     #[cfg(all(target_os = "linux", not(miri)))]
     fn may_lock(bytes: usize) {
@@ -517,15 +560,18 @@ pub(crate) mod tests {
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) }, 0);
     }
 
-    /// Seals a value, opens it, and encrypts it for a file.
+    /// Checks some blocks, and reads what is in a file.
     #[cfg(not(miri))]
-    fn use_a_value() -> Result<(), Error> {
-        use crate::{Cipher, SealedValue, StreamWriter};
-        use shrouded::Expose;
-        let value = SealedValue::seal(&[1; 5000])?;
-        assert_eq!(value.reveal()?.expose(), [1; 5000]);
-        let written = StreamWriter::new(Cipher::ChaCha20)?.append(&value)?;
-        assert_eq!(written.len(), 5000);
+    fn read_a_file(gzip: bool) -> Result<(), Error> {
+        use crate::keys::tests::{blocks, SEED, TRANSFORMED};
+        use crate::{read::tests::sample_file, FileKeys, OuterCipher};
+        let keys = FileKeys::new(SEED, TRANSFORMED)?;
+        let (stream, all) = blocks(&[5, 0]);
+        assert_eq!(keys.read_blocks(&stream, &|| true)?, all);
+        let (encoding, data) = sample_file(OuterCipher::Aes256, gzip);
+        let payload = keys.read_payload(encoding, &data, &|| true)?;
+        assert_eq!(payload.xml.len(), 100_000);
+        assert_eq!(payload.attachments.len(), 2);
         Ok(())
     }
 
@@ -541,8 +587,15 @@ pub(crate) mod tests {
     #[cfg(all(target_os = "linux", not(miri)))]
     #[ignore = "a child of the test above"]
     fn child_may_lock_nothing() {
-        use crate::{Cipher, SealedValue, StreamKey, StreamWriter};
+        use crate::{Cipher, Encoding, FileKeys, OuterCipher};
+        use crate::{SealedValue, StreamKey, StreamWriter};
         use shrouded::Expose;
+        let keys = FileKeys::new(b"seed", &[1; 32]).unwrap();
+        let encoding = Encoding {
+            cipher: OuterCipher::Aes256,
+            iv: &[0; 16],
+            gzip: true,
+        };
         let key = std::sync::Arc::new(StreamKey::new(Cipher::ChaCha20, b"key").unwrap());
         let value = SealedValue::from_file(&key, 0, vec![1, 2, 3]);
         let other = SealedValue::from_file(&key, 3, vec![1, 2, 3]);
@@ -556,6 +609,9 @@ pub(crate) mod tests {
             memory(value.reveal().err());
             memory(value.reveal_text().err());
             memory(value.reveal_text_lossy().err());
+            memory(FileKeys::new(b"seed", &[1; 32]).err());
+            memory(keys.read_blocks(&[0; 36], &|| true).err());
+            memory(keys.read_payload(encoding, &[0; 16], &|| true).err());
         };
         // There is a stack from before, which is enough for this.
         assert!(!value.is_same(&other).unwrap());
@@ -579,7 +635,7 @@ pub(crate) mod tests {
         let new = SealedValue::seal(b"new").unwrap();
         assert_eq!(new.reveal_text().unwrap().expose(), "new");
         StreamWriter::new(Cipher::Salsa20).unwrap().append(&new).unwrap();
-        use_a_value().unwrap();
+        read_a_file(true).unwrap();
         assert!(!crate::backend::make_room(), "a stack was locked");
     }
 
@@ -589,7 +645,7 @@ pub(crate) mod tests {
     #[cfg(not(miri))]
     fn every_operation_works_in_ordinary_memory() {
         let out = this_program()
-            .arg("value::")
+            .args(["value::", "keys::", "read::", "kept::"])
             // It measures the locked stack.
             .args(["--skip", "no_operation_uses_a_third_of_its_stack"])
             .env(crate::refusal::VARIABLE, "1")
@@ -598,7 +654,7 @@ pub(crate) mod tests {
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "{said}");
         let passed = said.lines().filter(|l| l.ends_with("... ok")).count();
-        assert!(passed > 10, "{passed} tests ran: {said}");
+        assert!(passed > 20, "{passed} tests ran: {said}");
         println!("{passed} tests passed in ordinary memory");
     }
 
@@ -615,7 +671,7 @@ pub(crate) mod tests {
     #[ignore = "a child of the test above"]
     fn child_has_no_need() {
         allow_ordinary_memory();
-        use_a_value().unwrap();
+        read_a_file(true).unwrap();
         assert_eq!(protection(), Protection::Locked);
         assert!(crate::backend::make_room(), "no locked stack was used");
     }
@@ -636,7 +692,7 @@ pub(crate) mod tests {
         // A quarter of what a thread has by default. 320 kB are enough without
         // optimization and 96 kB with it, on x86-64.
         let thread = std::thread::Builder::new().stack_size(512 << 10);
-        let work = || use_a_value().unwrap();
+        let work = || read_a_file(true).unwrap();
         thread.spawn(work).unwrap().join().unwrap();
         assert_eq!(protection(), Protection::EncryptedOnly);
     }

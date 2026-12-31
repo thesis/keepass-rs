@@ -8,13 +8,15 @@
 //! a later open of the same on-disk database state — and, together with the KDF
 //! seed a save minted (see [`CapturedKdf`]), on a later save too.
 
-use shrouded::{Expose, ShroudError, ShroudedArray};
-use zeroize::{Zeroize, Zeroizing};
+use sealed_values::secret_memory;
+use shrouded::{Expose, ExposeMut, ShroudError, ShroudedArray};
+use zeroize::Zeroizing;
 
 use crate::{
     config::KdfConfig,
     crypt::{calculate_sha256, CryptographyError},
     key::{DatabaseKey, DatabaseKeyError},
+    sealed::wiping::wipe_stack_after,
 };
 
 /// The 32-byte post-KDF transformed key, before it is combined with the
@@ -23,34 +25,46 @@ use crate::{
 /// Holding it is equivalent in power to holding the composite key (password +
 /// keyfile) for one specific on-disk state, so it is treated as a secret: the
 /// bytes live in `shrouded` secure memory (mlock'd, guard-paged, excluded from
-/// core dumps via `MADV_DONTDUMP`, zeroized on drop). There is deliberately no
+/// core dumps via `MADV_DONTDUMP`, zeroized on drop) unless the program allowed
+/// less, see [`crate::allow_ordinary_memory`]. There is deliberately no
 /// `Clone` and no `Display`.
 pub struct TransformedKey(ShroudedArray<32>);
 
 impl TransformedKey {
     /// Wrap raw transformed-key bytes (e.g. read back from a cache). `bytes` is
     /// zeroized as it moves into secure memory.
+    ///
+    /// Refused memory is an error here as for a protected value, unless the
+    /// program called [`crate::allow_ordinary_memory`].
     pub fn from_bytes(bytes: [u8; 32]) -> Result<Self, ShroudError> {
-        Ok(Self(ShroudedArray::from_array(bytes)?))
+        Self::copy_of(&Zeroizing::new(bytes))
+    }
+
+    fn copy_of(bytes: &[u8; 32]) -> Result<Self, ShroudError> {
+        let mut key = secret_memory(ShroudedArray::new_with_policy)?;
+        key.expose_mut().copy_from_slice(bytes);
+        Ok(Self(key))
     }
 
     /// Run the KDF over the composite key, which is the expensive step.
+    ///
+    /// It works in ordinary memory, and wipes what it leaves there.
     pub(crate) fn derive<E>(db_key: &DatabaseKey, kdf_config: &KdfConfig, kdf_seed: &[u8]) -> Result<Self, E>
     where
         E: From<DatabaseKeyError> + From<CryptographyError> + From<ShroudError>,
     {
-        #[cfg(feature = "challenge_response")]
-        let db_key = db_key.clone().perform_challenge(kdf_seed)?;
+        wipe_stack_after(|| {
+            #[cfg(feature = "challenge_response")]
+            let db_key = db_key.clone().perform_challenge(kdf_seed)?;
 
-        let key_elements = db_key.get_key_elements()?;
-        let key_elements: Vec<&[u8]> = key_elements.iter().map(|v| &v[..]).collect();
-        let composite_key = calculate_sha256(&key_elements);
-        let mut key = kdf_config
-            .get_kdf_seeded(kdf_seed)
-            .transform_key(&composite_key)?;
-        let kept = Self::from_bytes(key.0);
-        key.as_mut_slice().zeroize();
-        Ok(kept?)
+            let key_elements = db_key.get_key_elements()?;
+            let key_elements: Vec<&[u8]> = key_elements.iter().map(|v| &v[..]).collect();
+            let composite_key = calculate_sha256(&key_elements);
+            let key = kdf_config
+                .get_kdf_seeded(kdf_seed)
+                .transform_key(&composite_key)?;
+            Ok(Self::copy_of(&key.0)?)
+        })
     }
 
     /// The raw 32 transformed-key bytes.

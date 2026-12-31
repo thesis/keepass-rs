@@ -384,6 +384,11 @@ pub enum Kdbx4InnerHeaderError {
     #[error("Inner header incomplete - missing {0}")]
     Incomplete(&'static str),
 
+    /// The inner header has an entry that is unknown, or misses one, or is cut short
+    #[cfg(feature = "sealed")]
+    #[error("Invalid inner header")]
+    Invalid,
+
     /// The file ended unexpectedly while parsing the inner header
     #[error("Unexpected end of file while parsing inner header")]
     UnexpectedEof,

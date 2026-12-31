@@ -1,11 +1,11 @@
 use std::io::Read;
 
-use base64::{engine::general_purpose as base64_engine, Engine as _};
 use quick_xml::{encoding::EncodingError, events::Event, reader::Reader, XmlVersion};
 use thiserror::Error;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::crypt::calculate_sha256;
+use crate::variant::{decode_base64, decode_hex, read_to_end, without_spaces};
 
 pub type KeyElement = Vec<u8>;
 pub type KeyElements = Vec<KeyElement>;
@@ -20,14 +20,13 @@ fn parse_xml_keyfile(xml: &[u8]) -> Result<KeyElement, ParseXmlKeyFileError> {
     let mut tag_stack = Vec::new();
 
     let mut key_version: Option<String> = None;
-    let mut key_value: Option<String> = None;
+    let mut key_value: Option<Zeroizing<String>> = None;
 
     let mut reader = Reader::from_reader(xml);
-    let mut buf = Vec::new();
     let mut xml_version = XmlVersion::Implicit1_0;
 
     loop {
-        match reader.read_event_into(&mut buf)? {
+        match reader.read_event()? {
             Event::Eof => break,
 
             Event::Decl(e) => {
@@ -43,10 +42,10 @@ fn parse_xml_keyfile(xml: &[u8]) -> Result<KeyElement, ParseXmlKeyFileError> {
             }
 
             Event::Text(e) => {
-                let s = e.xml_content(xml_version).into_owned();
+                let s = Zeroizing::new(e.xml_content(xml_version).into_owned());
 
                 if tag_stack == ["KeyFile", "Meta", "Version"] {
-                    key_version = Some(s);
+                    key_version = Some(s.to_string());
                     continue;
                 }
 
@@ -62,30 +61,25 @@ fn parse_xml_keyfile(xml: &[u8]) -> Result<KeyElement, ParseXmlKeyFileError> {
 
     let key_value = key_value.ok_or(ParseXmlKeyFileError::EmptyKey)?;
 
-    let key_bytes = key_value.as_bytes().to_vec();
+    let key_bytes = Zeroizing::new(key_value.as_bytes().to_vec());
 
     if key_version == Some("2.0".to_string()) {
         // TODO we should also validate the integrity of a v2 keyfile using the hash value
 
-        let trimmed_key = key_value
-            .trim()
-            .replace(" ", "")
-            .replace("\n", "")
-            .replace("\t", "")
-            .replace("\r", "");
+        let trimmed_key = without_spaces(key_value.trim());
 
-        return if let Ok(key) = hex::decode(&trimmed_key) {
+        return if let Ok(key) = decode_hex(&trimmed_key) {
             Ok(key)
         } else {
-            Ok(key_bytes)
+            Ok(key_bytes.to_vec())
         };
     }
 
     // Check if the key is base64-encoded. If yes, return decoded bytes
-    if let Ok(key) = base64_engine::STANDARD.decode(&key_bytes) {
+    if let Ok(key) = decode_base64(&key_bytes) {
         Ok(key)
     } else {
-        Ok(key_bytes)
+        Ok(key_bytes.to_vec())
     }
 }
 
@@ -119,7 +113,7 @@ fn parse_keyfile(buffer: &[u8]) -> Result<KeyElement, DatabaseKeyError> {
 
     // legacy hex key format
     if buffer.len() == 64 {
-        if let Ok(key_bytes) = hex::decode(buffer) {
+        if let Ok(key_bytes) = decode_hex(buffer) {
             return Ok(key_bytes);
         }
     }
@@ -169,8 +163,7 @@ impl DatabaseKey {
     /// requested, so errors with keyfile parsing will only be raised at that point, not when
     /// calling this method.
     pub fn with_keyfile(mut self, keyfile: &mut dyn Read) -> Result<Self, std::io::Error> {
-        let mut buf = Vec::new();
-        keyfile.read_to_end(&mut buf)?;
+        let buf = read_to_end(keyfile)?;
 
         self.keyfile = Some(buf);
 
@@ -201,8 +194,8 @@ impl DatabaseKey {
         Default::default()
     }
 
-    pub(crate) fn get_key_elements(&self) -> Result<KeyElements, DatabaseKeyError> {
-        let mut out = Vec::new();
+    pub(crate) fn get_key_elements(&self) -> Result<Zeroizing<KeyElements>, DatabaseKeyError> {
+        let mut out = Zeroizing::new(Vec::new());
 
         if let Some(p) = &self.password {
             out.push(calculate_sha256(&[p.as_bytes()]).to_vec());

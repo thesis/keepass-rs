@@ -9,6 +9,7 @@ use crate::{
 
 use byteorder::{ByteOrder, LittleEndian};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use std::convert::TryFrom;
 
@@ -217,7 +218,7 @@ pub(crate) fn parse_kdbx3(data: &[u8], db_key: &DatabaseKey) -> Result<Database,
 pub(crate) fn decrypt_kdbx3(
     data: &[u8],
     db_key: &DatabaseKey,
-) -> Result<(DatabaseConfig, Box<dyn Cipher>, Vec<u8>), DatabaseOpenError> {
+) -> Result<(DatabaseConfig, Box<dyn Cipher>, Zeroizing<Vec<u8>>), DatabaseOpenError> {
     let version = DatabaseVersion::parse(data)?;
     let header = parse_outer_header(data)
         .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(Kdbx3OpenError::OuterHeader(e))))?;
@@ -259,6 +260,7 @@ pub(crate) fn decrypt_kdbx3(
         .outer_cipher_config
         .get_cipher(&master_key, header.outer_iv.as_ref())?
         .decrypt(payload_encrypted)?;
+    let payload = Zeroizing::new(payload);
 
     // Check if we decrypted correctly
     let payload_start = payload
@@ -268,7 +270,8 @@ pub(crate) fn decrypt_kdbx3(
         return Err(DatabaseKeyError::IncorrectKey.into());
     }
 
-    let mut buf = Vec::new();
+    // The blocks are shorter than the payload, so this never grows.
+    let mut buf = Zeroizing::new(Vec::with_capacity(payload.len()));
 
     pos = 32;
     let mut block_index = 0;
@@ -311,13 +314,13 @@ pub(crate) fn decrypt_kdbx3(
         }
 
         // Decompress block_buffer_compressed
-        buf.append(&mut block_buffer_compressed.to_vec());
+        buf.extend_from_slice(block_buffer_compressed);
 
         pos += 40 + block_size;
         block_index += 1;
     }
 
-    let xml = compression.decompress(&buf)?;
+    let xml = Zeroizing::new(compression.decompress(&buf)?);
 
     Ok((config, inner_decryptor, xml))
 }

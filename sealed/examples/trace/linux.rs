@@ -11,8 +11,13 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
+use cbc::cipher::block_padding::Pkcs7;
+use cbc::cipher::BlockModeEncrypt;
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
-use sealed_values::{Cipher, SealedValue, StreamKey, StreamWriter};
+use flate2::write::GzEncoder;
+use hmac::{Hmac, KeyInit, Mac};
+use sealed_values::{Cipher, Encoding, FileKeys, OuterCipher};
+use sealed_values::{SealedValue, StreamKey, StreamWriter};
 use sha2::{Digest, Sha256, Sha512};
 use shrouded::{Expose, ExposeMut, ShroudedBytes};
 
@@ -21,7 +26,12 @@ const PREFIX: &[u8] = b"prefix";
 const AT: u64 = 1000;
 /// The pipe of a child besides its input.
 const FROM_PARENT: i32 = 19;
-const ALL: [&str; 11] = [
+/// Of the file that is read.
+const SEED: &[u8] = b"a seed";
+const IV: [u8; 16] = [5; 16];
+const XML: &[u8] = b"<xml>some text, some more text</xml>";
+const HEADER: &[u8] = b"a header";
+const ALL: [&str; 15] = [
     "ordinary",
     "scrubbed",
     "leak",
@@ -33,6 +43,10 @@ const ALL: [&str; 11] = [
     "append",
     "is_same",
     "sha256",
+    "file_keys",
+    "check_header",
+    "read_blocks",
+    "read_payload",
 ];
 /// The same work without this crate, to see that the tracer finds it.
 const CONTROLS: [&str; 2] = ["ordinary", "scrubbed"];
@@ -90,7 +104,8 @@ fn scrub() {
 }
 
 /// Overwrites the stack that an operation is about to use. What the set-up
-/// left there is public, but not the same in the two runs. A result is moved with its unused bytes, so with old ones.
+/// left there is public, such as the MAC of a header, but not the same in the
+/// two runs. A result is moved with its unused bytes, so with old ones.
 #[inline(never)]
 fn clear_the_stack() {
     let area = [0u8; 128 << 10];
@@ -119,15 +134,21 @@ fn child(operation: &str) {
         const PR_PAC_SET_ENABLED_KEYS: libc::c_int = 60;
         libc::prctl(PR_PAC_SET_ENABLED_KEYS, 0xf_usize, 0_usize, 0_usize, 0_usize);
     }
-    let mut secrets = ShroudedBytes::new_with(64 + VALUE, |to| {
+    let mut secrets = ShroudedBytes::new_with(96 + VALUE, |to| {
         std::io::stdin().lock().get_mut_locked(to);
     })
     .unwrap();
-    let (inner, plain) = secrets.expose_mut().split_at_mut(64);
+    let (inner, rest) = secrets.expose_mut().split_at_mut(64);
+    let (transformed, plain) = rest.split_at_mut(32);
+    let transformed: &[u8; 32] = (&*transformed).try_into().unwrap();
     let mut sealed = [0u8; VALUE];
     // SAFETY: the parent gave this process the pipe, and nothing else uses it.
     let mut from_parent = unsafe { std::fs::File::from_raw_fd(FROM_PARENT) };
     from_parent.read_exact(&mut sealed).unwrap();
+    let mut mac = [0u8; 32];
+    from_parent.read_exact(&mut mac).unwrap();
+    let mut signed = Vec::new();
+    from_parent.read_to_end(&mut signed).unwrap();
 
     // Everything an operation makes only once is made before.
     let new_key = |inner: &[u8]| StreamKey::new(Cipher::ChaCha20, inner).unwrap();
@@ -145,6 +166,15 @@ fn child(operation: &str) {
     keep.is_same(&SealedValue::seal(b"warm").unwrap()).unwrap();
     keep.sha256(b"").unwrap();
     out.expose_mut().copy_from_slice(&sealed);
+
+    let encoding = Encoding {
+        cipher: OuterCipher::Aes256,
+        iv: &IV,
+        gzip: true,
+    };
+    let of_parent = FileKeys::new(SEED, transformed).unwrap();
+    let contents = of_parent.read_blocks(&signed, &|| true).unwrap();
+    let read = || of_parent.read_payload(encoding, &contents, &|| true).unwrap();
 
     clear_the_stack();
     stop();
@@ -169,6 +199,10 @@ fn child(operation: &str) {
         "sha256" => {
             black_box(value.sha256(PREFIX).unwrap());
         }
+        "file_keys" => drop(black_box(FileKeys::new(SEED, transformed).unwrap())),
+        "check_header" => assert!(of_parent.check_header(HEADER, &mac).unwrap()),
+        "read_blocks" => drop(black_box(of_parent.read_blocks(&signed, &|| true).unwrap())),
+        "read_payload" => drop(black_box(read())),
         other => panic!("{other}"),
     }
     stop();
@@ -207,8 +241,16 @@ fn stop() {
 
 struct Secrets {
     inner: Vec<u8>,
+    /// The key that a KDF gave for a file.
+    transformed: Vec<u8>,
     plain: Vec<u8>,
     sealed: Vec<u8>,
+    /// The encrypted contents of a file, with `inner` as its inner key and
+    /// `plain` as an attachment.
+    contents: Vec<u8>,
+    /// The same in blocks with their MACs.
+    signed: Vec<u8>,
+    header_mac: Vec<u8>,
     pieces: Pieces,
 }
 
@@ -219,6 +261,91 @@ fn add(pieces: &mut Pieces, bytes: &[u8], what: &'static str) {
     for piece in bytes.windows(8) {
         pieces.insert(u64::from_ne_bytes(piece.try_into().unwrap()), what);
     }
+}
+
+/// All that comes from the keys of a file. Returns the one for its contents.
+fn add_file_keys(pieces: &mut Pieces, seed: &[u8], transformed: &[u8]) -> Vec<u8> {
+    let outer = Sha256::digest([seed, transformed].concat()).to_vec();
+    let mac = Sha512::digest([seed, transformed, &[1]].concat());
+    add(pieces, &outer, "outer key");
+    add(pieces, &round_keys(&outer)[32..], "outer round keys");
+    add(pieces, &mac, "MAC key");
+    for block in [0, 1, u64::MAX] {
+        let key = Sha512::digest([&block.to_le_bytes(), &mac[..]].concat());
+        add(pieces, &key, "MAC key of a block");
+        // As HMAC mixes it.
+        for with in [0x36, 0x5c] {
+            let mixed: Vec<u8> = key.iter().map(|b| b ^ with).collect();
+            add(pieces, &mixed, "MAC key of a block, mixed");
+        }
+    }
+    outer
+}
+
+/// The fifteen round keys of AES-256, one after the other. The first two are
+/// the key itself.
+fn round_keys(key: &[u8]) -> Vec<u8> {
+    let mut sbox = [0x63u8; 256];
+    let (mut p, mut q) = (1u8, 1u8);
+    loop {
+        p ^= (p << 1) ^ if p & 0x80 != 0 { 0x1b } else { 0 };
+        q ^= q << 1;
+        q ^= q << 2;
+        q ^= q << 4;
+        q ^= if q & 0x80 != 0 { 0x09 } else { 0 };
+        let x = q ^ q.rotate_left(1) ^ q.rotate_left(2) ^ q.rotate_left(3) ^ q.rotate_left(4);
+        sbox[p as usize] = x ^ 0x63;
+        if p == 1 {
+            break;
+        }
+    }
+    let mut words: Vec<[u8; 4]> = key.chunks(4).map(|c| c.try_into().unwrap()).collect();
+    for i in 8..60 {
+        let mut t = words[i - 1];
+        if i % 8 == 0 {
+            t.rotate_left(1);
+        }
+        if i % 4 == 0 {
+            t = t.map(|b| sbox[b as usize]);
+        }
+        if i % 8 == 0 {
+            t[0] ^= 1 << (i / 8 - 1);
+        }
+        let back = words[i - 8];
+        words.push([0, 1, 2, 3].map(|j| t[j] ^ back[j]));
+    }
+    words.concat()
+}
+
+/// One block with `contents`, and the empty one.
+fn signed(transformed: &[u8], contents: &[u8]) -> Vec<u8> {
+    let mac = Sha512::digest([SEED, transformed, &[1]].concat());
+    let mut out = Vec::new();
+    for (index, block) in [(0u64, contents), (1, &[])] {
+        let len = (block.len() as u32).to_le_bytes();
+        let key = Sha512::digest([&index.to_le_bytes(), &mac[..]].concat());
+        let mac = Hmac::<Sha256>::new_from_slice(&key)
+            .unwrap()
+            .chain_update(index.to_le_bytes())
+            .chain_update(len)
+            .chain_update(block);
+        out.extend(mac.finalize().into_bytes());
+        out.extend(len);
+        out.extend(block);
+    }
+    out
+}
+
+/// The MAC of the file's header.
+fn header_mac(transformed: &[u8]) -> Vec<u8> {
+    let mac = Sha512::digest([SEED, transformed, &[1]].concat());
+    let key = Sha512::digest([&u64::MAX.to_le_bytes(), &mac[..]].concat());
+    let mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
+    mac.chain_update(HEADER).finalize().into_bytes().to_vec()
+}
+
+fn field(kind: u8, data: &[u8]) -> Vec<u8> {
+    [&[kind][..], &(data.len() as u32).to_le_bytes(), data].concat()
 }
 
 fn secrets() -> Secrets {
@@ -237,8 +364,26 @@ fn secrets() -> Secrets {
     cipher.seek(AT);
     cipher.apply_keystream(&mut sealed);
 
+    let mut transformed = vec![0u8; 32];
+    getrandom::fill(&mut transformed).unwrap();
     let mut pieces = HashMap::new();
+    let outer = add_file_keys(&mut pieces, SEED, &transformed);
+    let payload = [
+        field(1, &3u32.to_le_bytes()),
+        field(2, &inner),
+        field(3, &[&[1], &plain[..]].concat()),
+        field(0, b""),
+        XML.to_vec(),
+    ];
+    // In a stored block, so that the keys are in it as they are.
+    let mut zip = GzEncoder::new(Vec::new(), flate2::Compression::none());
+    zip.write_all(&payload.concat()).unwrap();
+    let contents = cbc::Encryptor::<aes::Aes256>::new_from_slices(&outer, &IV)
+        .unwrap()
+        .encrypt_padded_vec::<Pkcs7>(&zip.finish().unwrap());
+
     let mut add = |bytes: &[u8], what| add(&mut pieces, bytes, what);
+    add(&transformed, "transformed key");
     add(&inner, "inner key");
     add(&hash, "stream key");
     add(&plain, "plaintext");
@@ -254,9 +399,13 @@ fn secrets() -> Secrets {
         }
     }
     Secrets {
+        signed: signed(&transformed, &contents),
+        header_mac: header_mac(&transformed),
         inner,
+        transformed,
         plain,
         sealed,
+        contents,
         pieces,
     }
 }
@@ -516,8 +665,11 @@ fn trace(operation: &str, s: &Secrets) -> Run {
     let pid = child.id() as i32;
     let mut pipe = child.stdin.take().unwrap();
     pipe.write_all(&s.inner).unwrap();
+    pipe.write_all(&s.transformed).unwrap();
     pipe.write_all(&s.plain).unwrap();
     sealed_write.write_all(&s.sealed).unwrap();
+    sealed_write.write_all(&s.header_mac).unwrap();
+    sealed_write.write_all(&s.signed).unwrap();
     drop(sealed_write);
 
     wait(pid); // the exec
@@ -647,7 +799,9 @@ fn parent(operation: &str) -> bool {
             let is_ciphertext = |d: &Difference| d.address + d.bytes[0].len() as u64 <= lowest + VALUE as u64;
             let is_result = |d: &Difference| match operation {
                 "sha256" => is_part(d, [&hash_a, &hash_b]),
-                "seal" | "append" => is_ciphertext(d),
+                // What is in the blocks is still encrypted.
+                "read_blocks" => is_part(d, [&first.contents, &second.contents]),
+                "seal" | "append" | "read_payload" => is_ciphertext(d),
                 _ => false,
             };
             let (results, unexplained): (Vec<_>, Vec<_>) = differ.iter().partition(|d| is_result(d));

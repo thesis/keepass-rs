@@ -405,10 +405,10 @@ pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, D
     let key_elements = db_key.get_key_elements()?;
     let key_elements: Vec<&[u8]> = key_elements.iter().map(|v| &v[..]).collect();
     let composite_key = if key_elements.len() == 1 {
-        #[allow(clippy::indexing_slicing, clippy::expect_used)] // key_elements is guaranteed to be 1 byte
+        #[allow(clippy::indexing_slicing)] // key_elements is guaranteed to be 1 byte
         let key_element: [u8; 32] = key_elements[0]
             .try_into()
-            .expect("initializing from single element should always succeed");
+            .map_err(|_| DatabaseKeyError::InvalidKeyFile)?;
         GenericArray::from(key_element) // single pass of SHA256, already done before the call to parse()
     } else {
         calculate_sha256(&key_elements) // second pass of SHA256
@@ -441,6 +441,7 @@ pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, D
         .get_cipher(&master_key, header.encryption_iv.as_ref())
         .expect("Database key correctly derived")
         .decrypt(payload_encrypted)?;
+    let payload_padded = zeroize::Zeroizing::new(payload_padded);
 
     let padlen = payload_padded
         .last()
@@ -587,6 +588,21 @@ mod kdb_tests {
         assert!(matches!(
             parse_kdb(&file, &key),
             Err(DatabaseOpenError::UnexpectedEof)
+        ));
+    }
+
+    #[test]
+    fn a_key_file_with_a_short_key() {
+        let key_file = "<KeyFile><Key><Data>AAAA</Data></Key></KeyFile>";
+        let key = DatabaseKey::new().with_keyfile(&mut key_file.as_bytes()).unwrap();
+        let file = kdb_file(
+            &[0x05],
+            &DatabaseKey::new().with_password(&crate::test_credentials::new_password()),
+        );
+
+        assert!(matches!(
+            parse_kdb(&file, &key),
+            Err(DatabaseOpenError::Key(DatabaseKeyError::InvalidKeyFile))
         ));
     }
 }

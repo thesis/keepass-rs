@@ -8,11 +8,11 @@
 # the file in this branch. fork/check-counterparts.sh fails when they differ.
 # Read upstream's change before you put a new hash here. See FORK.md.
 
-2f87b1304cfe862addc9a3156f4565a20904b46b  src/format/kdbx4/parse.rs         src/format/kdbx4/sealed.rs src/format/kdbx4/payload.rs
+2f87b1304cfe862addc9a3156f4565a20904b46b  src/format/kdbx4/parse.rs         src/format/kdbx4/sealed.rs sealed/src/read.rs sealed/src/keys.rs
 7418900893370ae78f968cc81943ae5986973f28  src/format/kdbx4/dump.rs          src/format/kdbx4/sealed.rs
-56cd3b85af08c9543ce681a7424dcb80169fc971  src/format/hmac_block_stream.rs   src/format/kdbx4/payload.rs
-9ef4fa4c1bd72cc553cc0c7c715e1cd9f022e0e2  src/compression.rs                src/format/kdbx4/payload.rs
-77fe326ff13324a295677f1a0d6ca25f4e015d7b  src/crypt/ciphers.rs              sealed/src/value.rs src/format/kdbx4/payload.rs
+56cd3b85af08c9543ce681a7424dcb80169fc971  src/format/hmac_block_stream.rs   sealed/src/read.rs sealed/src/keys.rs
+9ef4fa4c1bd72cc553cc0c7c715e1cd9f022e0e2  src/compression.rs                sealed/src/read.rs src/sealed/wiping.rs
+77fe326ff13324a295677f1a0d6ca25f4e015d7b  src/crypt/ciphers.rs              sealed/src/value.rs sealed/src/read.rs
 b46f65e86c24209fbd2847589a8fae0fb02c692e  src/config.rs                     src/sealed/mod.rs
 1118a8849089118ba6a90d9dc236bb6e1cdbb3ed  src/db/open.rs                    src/sealed/database.rs
 6dc4264cc3f2286b3a5bd3c3b59f4cf4904d54be  src/db/save.rs                    src/sealed/database.rs

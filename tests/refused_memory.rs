@@ -13,7 +13,7 @@ mod common;
 use keepass::{
     config::KdfConfig,
     db::{fields, DatabaseOpenError, DatabaseSaveError, Value, ValueError},
-    Database, DatabaseKey, Protection,
+    Database, DatabaseKey, Protection, TransformedKey,
 };
 
 fn assert_refused(error: Option<impl std::error::Error>) {
@@ -89,13 +89,13 @@ fn refused_memory_is_an_error_until_the_program_allows_ordinary_memory() {
         error
     );
     assert_refused(error);
+    assert!(TransformedKey::from_bytes([1; 32]).is_err());
 
     // The same, now that it is allowed.
     assert_eq!(keepass::protection(), Protection::Locked);
     keepass::allow_ordinary_memory();
     assert_eq!(keepass::protection(), Protection::Locked);
-    let new = Value::<String>::seal("new").unwrap();
-    assert_eq!(&*new.reveal().unwrap(), "new");
+    assert_eq!(TransformedKey::from_bytes([1; 32]).unwrap().as_bytes(), &[1; 32]);
     assert_eq!(keepass::protection(), Protection::EncryptedOnly);
 
     let opened = Database::open(&mut &file[..], key.clone()).unwrap();

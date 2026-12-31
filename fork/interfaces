@@ -22,27 +22,33 @@
 fork-only  tests/transformed_key.rs       open and save with a captured key
 35         Cargo.toml                     the feature `sealed`; the workspace that has `sealed` and `upstream` in it; jiff for chrono; test dependencies
 5          src/config.rs                  `get_cipher` for the inner stream is only for upstream's reader; the size of a KDF seed is shared
-22         src/db/open.rs                 names the readers through src/variant.rs; two errors of the feature `sealed`
+25         src/db/open.rs                 names the readers through src/variant.rs; two errors of the feature `sealed`
 26         src/db/save.rs                 jiff DateTime; errors of the feature `sealed`
 8          src/format/kdbx4/dump.rs       the writer of the feature `sealed` takes the place of this one
-19         src/format/kdbx4/mod.rs        the feature `sealed` leaves some of this unused; test passwords read from a file
-25         src/format/kdbx4/parse.rs      header length checks; the reader of the feature `sealed` takes the place of this one
+17         src/format/kdbx4/mod.rs        the feature `sealed` leaves some of this unused; test passwords read from a file
+30         src/format/kdbx4/parse.rs      header length checks; the reader of the feature `sealed` takes the place of this one
 22         src/lib.rs                     the fork's modules and exports
 
 ## Cancellable open
 
 fork-only  tests/cancel_open.rs           stops an open at every step
+20         src/crypt/ciphers.rs           keys and plaintext zeroed
 
 ## Protected values
 
 fork-only  src/format/xml_db/deferred.rs  keeps the protected values out of the document that serde reads
 fork-only  tests/no_plain_copies.rs       looks for secrets in the memory an open or a save frees
+5          src/crypt/kdf.rs               the memory of Argon2 zeroed
+5          src/key/yubikey.rs             zero the decoded challenge secret
 
 ## Sealed values
 
 fork-only  sealed/Cargo.toml                    the crate that keeps secrets encrypted in memory
 fork-only  sealed/src/lib.rs                    what it promises on each platform, and its errors
 fork-only  sealed/src/value.rs                  encrypted values, their keys, the key stream of a new file
+fork-only  sealed/src/kept.rs                   a state in locked memory that lasts between two calls
+fork-only  sealed/src/keys.rs                   the keys of a KDBX4 file, and the MACs it checks with them
+fork-only  sealed/src/read.rs                   decrypts and decompresses a KDBX4 file in locked memory
 fork-only  sealed/src/portable.rs               for targets without locked memory: encrypts, and wipes after each call
 fork-only  sealed/src/locked/mod.rs             the full protection: all work in locked memory
 fork-only  sealed/src/locked/bench.rs           the few locked stacks that calls share
@@ -53,6 +59,11 @@ fork-only  sealed/examples/trace.rs             looks at memory after every inst
 fork-only  sealed/examples/trace/linux.rs       the tracer itself
 fork-only  sealed/tests/timing.rs                how long one password takes
 fork-only  sealed/tests/build/locked_only.rs     a program that builds only with the full protection
+fork-only  fuzz/.gitignore                      what cargo-fuzz writes
+fork-only  fuzz/Cargo.toml                      the fuzz targets, with upstream's code to compare with
+fork-only  fuzz/src/lib.rs                      builds files from any input and compares what two readers make of them
+fork-only  fuzz/fuzz_targets/read_blocks.rs     a file with changed blocks
+fork-only  fuzz/fuzz_targets/read_payload.rs    a file with any contents
 fork-only  .github/workflows/sealed-values.yml  tests the crate on each system it supports
 7          examples/merge_databases.rs    with `sealed`, upstream's names for tests
 7          examples/open_database.rs      with `sealed`, upstream's names for tests
@@ -63,14 +74,16 @@ fork-only  .github/workflows/sealed-values.yml  tests the crate on each system i
 5          tests/attachment_history.rs    with `sealed`, upstream's names for tests
 5          tests/binary_pool.rs           with `sealed`, upstream's names for tests
 5          tests/spec_round_trip.rs       with `sealed`, upstream's names for tests
+fork-only  tests/low_lock_limit.rs        an open and a save under a limit of 64 kB of locked memory
 fork-only  tests/refused_memory.rs        refused memory is an error
+6          src/compression.rs             the feature `sealed` decompresses through src/sealed/wiping.rs
 7          src/crypt/mod.rs               an error of the feature `sealed`
 
 ## Header length checks
 
 fork-only  tests/malformed_headers.rs     truncated and mutated headers give errors
-90         src/format/kdb.rs              refuse short numbers and excess padding; KDF parameters without a key; seals passwords and attachments
-42         src/format/kdbx3.rs            refuse short header fields; KDF parameters without a key; protected values stay encrypted
+112        src/format/kdb.rs              refuse short numbers and excess padding; KDF parameters without a key; seals passwords and attachments; the test encrypts with cbc; keys and payload zeroed
+54         src/format/kdbx3.rs            refuse short header fields; KDF parameters without a key; protected values stay encrypted; payload and keys zeroed
 10         src/format/mod.rs              get_slice, a bounds-checked slice that cannot overflow; an error
 28         src/format/variant_dictionary.rs refuse short values
 
@@ -92,7 +105,7 @@ fork-only  src/test_credentials.rs        reads fixture passwords for the unit t
 fork-only  tests/resources/passwords.txt  the fixtures' passwords
 29         src/db/mod.rs                  unit tests read their passwords; the example reads and sets a protected value
 16         src/db/otp.rs                  unit tests read their passwords; an OTP record that cannot be opened is an error
-14         src/key/mod.rs                 unit tests read their passwords
+57         src/key/mod.rs                 unit tests read their passwords; the hash of a password and the parts of a key file zeroed
 10         tests/broken_files.rs          passwords read from the file
 76         tests/common/mod.rs            the password reader and random test passwords; jiff; with `sealed`, upstream's names for tests
 9          tests/empty_fields_preservation.rs passwords read from the file; with `sealed`, upstream's names for tests
@@ -132,8 +145,7 @@ fork-only  .github/workflows/upstream-merge.yml tries a merge of upstream every 
 
 ## The feature `sealed`
 
-fork-only  .github/workflows/features.yml tests the build without the feature, and more builds with it
-fork-only  src/format/kdbx4/payload.rs    decrypts and takes apart a payload in cancellable megabyte steps
+fork-only  .github/workflows/features.yml tests the build without the feature, more builds with it, and compares the two
 fork-only  src/format/kdbx4/sealed.rs     the KDBX4 reader and writer
 fork-only  src/sealed/accessors.rs        the getters of entries and groups, with names of their own
 fork-only  src/sealed/cancel.rs           the cancel check, the reader the XML parse uses, the chunked wipe
@@ -143,10 +155,11 @@ fork-only  src/sealed/read.rs             refused memory in an error of any dept
 fork-only  src/sealed/revealed.rs         a value that is open
 fork-only  src/sealed/transformed_key.rs  TransformedKey and CapturedKdf
 fork-only  src/sealed/value.rs            Value, with protected values encrypted
+fork-only  src/sealed/wiping.rs           buffers and a stack that are zeroed after use
 fork-only  src/sealed/zeroed.rs           does not compile if a cipher or a hash keeps its key
 fork-only  src/variant.rs                 the names that differ between the two builds
 fork-only  tests/common/taken_apart.rs    takes a KDBX4 file apart, for tests of memory
 fork-only  tests/common/upstream_names.rs upstream's names, so that upstream's tests run with the feature
 fork-only  tests/fixtures_read.rs         KDF parameters and custom data of the fixtures
-fork-only  tests/same_as_upstream.rs      compares the values of the two builds
+fork-only  tests/same_as_upstream.rs      compares the two readers
 fork-only  upstream/Cargo.toml            this crate without the feature, for tests to compare with
