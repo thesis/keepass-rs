@@ -471,7 +471,9 @@ without it side by side, in one test program. Every KDBX4 file in
 merges give the same values. So do files made with each choice of ciphers, KDF
 and key file. Files that are cut off or changed at any place, with good and
 with bad HMACs, get the same answer. The table `INTENDED` has the few errors
-that differ, each with its reason.
+that differ, each with its reason. Both also save each database. Each reads
+what the other wrote, and the two files are the same but for what is random or
+has no order.
 
 `fuzz/` has targets for cargo-fuzz. They give the same file to `sealed-values`
 and to upstream's reader, and compare what the two return. One target writes a

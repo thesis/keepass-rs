@@ -1,6 +1,6 @@
-//! Compares the values, and the KDBX4 reader, of the feature `sealed` with upstream's, which are still in
-//! `src/db/types/value.rs` and `src/format/kdbx4/` and which the package `keepass-upstream` builds
-//! without the feature.
+//! Compares the values, and the KDBX4 reader and writer, of the feature `sealed` with upstream's, which
+//! are still in `src/db/types/value.rs` and `src/format/kdbx4/` and which the package `keepass-upstream`
+//! builds without the feature.
 //!
 //! A change that upstream makes to those does not reach `src/sealed/value.rs`,
 //! `src/format/kdbx4/sealed.rs`, `src/format/xml_db/deferred.rs` or the crate `sealed-values` by itself.
@@ -15,20 +15,25 @@
 
 mod common;
 
-use std::{collections::BTreeMap, fs};
+use std::{collections::BTreeMap, convert::TryInto, fs};
 
-use common::taken_apart::Sealed;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cipher::{KeyIvInit, StreamCipher};
+use common::taken_apart::{decompress, inner_stream_key, Sealed};
 use keepass as new;
 use keepass::{
-    config::{CompressionConfig, InnerCipherConfig, OuterCipherConfig},
+    config::{CompressionConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
     db::{CustomDataItem, CustomDataValue, Value},
 };
 use keepass_upstream as old;
+use quick_xml::events::Event;
+use sha2::{Digest, Sha256, Sha512};
 
 /// Every way in which the two readers differ on purpose, for a file that neither may open: a part of
 /// upstream's error and of ours, as `Debug` shows them, and why.
 ///
-/// The challenge-response file is not compared, for a reason that [`fixtures`] gives.
+/// Two differences are not errors and are noted where they are allowed: the length of the key for protected
+/// values, at [`Document::inner`], and the challenge-response file, in [`fixtures`].
 const INTENDED: &[(&str, &str, &str)] = &[
     (
         "InnerHeader(",
@@ -157,6 +162,17 @@ macro_rules! package {
             std::panic::catch_unwind(|| $package::Database::parse(file, self::key(key)))
                 .map_err(|_| None)?
                 .map_err(|error| Some(format!("{error:?}")))
+        }
+
+        /// Leaves a gap in the IDs of attachments, which a file cannot have.
+        pub fn remove_an_attachment(db: &mut $package::Database) {
+            let entry = db
+                .iter_all_entries()
+                .find(|entry| entry.attachment_by_name("to remove").is_some());
+            let id = entry.unwrap().id();
+            db.entry_mut(id)
+                .unwrap()
+                .remove_attachment_by_name("to remove");
         }
 
         pub fn save(db: &$package::Database, key: &super::Key) -> Vec<u8> {
@@ -407,7 +423,10 @@ fn everything(combo: &common::Combo) -> new::Database {
             entry.set_unprotected("Title", format!("title {n}"));
         });
     }
-    // After the edits: an icon in memory does not list the past versions that have it.
+    // After the edits, so that no past version has it. Another one has to follow it.
+    entry.add_attachment("to remove", Value::unprotected(vec![1]));
+    entry.add_attachment("last", Value::unprotected(vec![2]));
+    // After the edits too: an icon in memory does not list the past versions that have it.
     entry.set_icon_custom_new(vec![1, 2, 3, 4]);
     db
 }
@@ -442,6 +461,31 @@ fn open_with_both(file: &[u8], key: &Key, what: &str) -> (new::Database, old::Da
         upstreams::open(file, key).unwrap_or_else(|error| panic!("{}, upstream's: {:?}", what, error));
     ours::contents(&ours).assert_same(&upstreams::contents(&upstreams), what);
     (ours, upstreams)
+}
+
+/// Saves with both writers, opens each file with both readers, and compares what is in the files.
+fn save_with_both(ours: &new::Database, upstreams: &old::Database, key: &Key, what: &str) {
+    // A save gives attachments new IDs if there is a gap in them, so only the two files have to be the same.
+    let has_gap = ours
+        .iter_all_attachments()
+        .any(|a| a.id().id() >= ours.iter_all_attachments().count());
+    let mut before = (!has_gap).then(|| ours::contents(ours));
+    let ours_file = ours::save(ours, key);
+    let upstreams_file = upstreams::save(upstreams, key);
+    for (writer, file) in [("our writer", &ours_file), ("upstream's writer", &upstreams_file)] {
+        let what = format!("{what}, {writer}");
+        let (read, _) = open_with_both(file, key, &what);
+        let read = ours::contents(&read);
+        before
+            .get_or_insert_with(|| read.clone())
+            .assert_same(&read, &what);
+    }
+    let [a, b] = [ours_file, upstreams_file].map(|file| Document::read(&file, key));
+    assert_eq!(a.header, b.header, "{what}: outer header");
+    assert_eq!(a.inner, b.inner, "{what}: inner header");
+    assert!(a.attachments == b.attachments, "{}: attachments", what);
+    let differ: Vec<_> = a.xml.iter().zip(&b.xml).filter(|(a, b)| a != b).take(5).collect();
+    assert!(a.xml == b.xml, "{}: {:#?}", what, differ);
 }
 
 #[test]
@@ -482,7 +526,22 @@ fn values_are_the_same_as_upstreams() {
 }
 
 #[test]
-fn every_choice_of_ciphers_opens_the_same() {
+fn every_fixture_opens_and_saves_the_same() {
+    let fixtures = fixtures();
+    assert!(fixtures.len() >= 17, "{} fixtures", fixtures.len());
+    for (name, file, key) in &fixtures {
+        let (mut ours, mut upstreams) = open_with_both(file, key, name);
+        // The writers are for one version alone, and a file can ask for a slow KDF.
+        ours.upgrade().unwrap();
+        upstreams.upgrade().unwrap();
+        ours.config.kdf_config = KdfConfig::Aes { rounds: 2 };
+        upstreams.config.kdf_config = old::config::KdfConfig::Aes { rounds: 2 };
+        save_with_both(&ours, &upstreams, key, name);
+    }
+}
+
+#[test]
+fn every_choice_of_ciphers_opens_and_saves_the_same() {
     std::thread::scope(|scope| {
         for combos in choices().chunks(6) {
             let combos = combos.to_vec();
@@ -490,13 +549,198 @@ fn every_choice_of_ciphers_opens_the_same() {
                 for combo in combos {
                     let key = combo_key(&combo);
                     let db = everything(&combo);
-                    let (read, upstreams) = open_with_both(&ours::save(&db, &key), &key, combo.label);
+                    let (mut read, mut upstreams) = open_with_both(&ours::save(&db, &key), &key, combo.label);
                     ours::contents(&db).assert_same(&ours::contents(&read), combo.label);
-                    open_with_both(&upstreams::save(&upstreams, &key), &key, combo.label);
+                    save_with_both(&read, &upstreams, &key, combo.label);
+
+                    ours::remove_an_attachment(&mut read);
+                    upstreams::remove_an_attachment(&mut upstreams);
+                    save_with_both(&read, &upstreams, &key, combo.label);
                 }
             });
         }
     });
+}
+
+/// A file as text and bytes that both writers have to agree on: decrypted, without what is random, and
+/// with what has no order in it sorted.
+struct Document {
+    /// The kind and the bytes of each field of the outer header, or its length if it is random.
+    header: Vec<(u8, Result<Vec<u8>, usize>)>,
+    /// The kind of each field of the inner header, its length, and the ID of the cipher. The length of the
+    /// key is left out: for ChaCha20 ours is 64 bytes, as KeePass writes it, and upstream's is 32. A reader
+    /// hashes a key of any length.
+    inner: Vec<(u8, usize)>,
+    /// Each with the byte that says if it is protected.
+    attachments: Vec<Vec<u8>>,
+    xml: Vec<String>,
+}
+
+impl Document {
+    fn read(file: &[u8], key: &Key) -> Self {
+        let mut source = file;
+        let mut db_key = new::DatabaseKey::new();
+        if let Some(password) = &key.password {
+            db_key = db_key.with_password(password);
+        }
+        if let Some(mut key_file) = key.key_file.as_deref() {
+            db_key = db_key.with_keyfile(&mut key_file).unwrap();
+        }
+        let (db, transformed) = new::Database::open_capturing_key(&mut source, db_key).unwrap();
+        let (sealed, encrypted) = Sealed::parse(file, &transformed.unwrap());
+        let payload = decrypt_outer(&db.config.outer_cipher_config, &sealed, encrypted);
+        let payload = decompress(payload, &db.config.compression_config);
+
+        let mut header = Vec::new();
+        let mut at = 12;
+        while at < sealed.head.len() - 64 {
+            let (kind, data) = field(&sealed.head, &mut at);
+            header.push((
+                kind,
+                match kind {
+                    4 | 7 => Err(data.len()),
+                    // The seed of the KDF is in here.
+                    11 => Err(data.len()),
+                    _ => Ok(data.to_vec()),
+                },
+            ));
+        }
+
+        let (mut inner, mut attachments) = (Vec::new(), Vec::new());
+        let mut at = 0;
+        let stream_key = match db.config.inner_cipher_config {
+            InnerCipherConfig::Plain => &[],
+            _ => inner_stream_key(&payload),
+        };
+        loop {
+            let (kind, data) = field(&payload, &mut at);
+            inner.push((kind, if kind == 2 { 0 } else { data.len() }));
+            match kind {
+                0 => break,
+                1 => inner.push((data[0], 4)),
+                3 => attachments.push(data.to_vec()),
+                _ => {}
+            }
+        }
+        let mut stream = InnerStream::new(&db.config.inner_cipher_config, stream_key);
+        Document {
+            header,
+            inner,
+            attachments,
+            xml: xml_lines(&payload[at..], &mut stream),
+        }
+    }
+}
+
+/// A field that starts with its kind and a length of four bytes.
+fn field<'a>(data: &'a [u8], at: &mut usize) -> (u8, &'a [u8]) {
+    let len = u32::from_le_bytes(data[*at + 1..*at + 5].try_into().unwrap()) as usize;
+    let start = *at + 5;
+    let kind = data[*at];
+    *at = start + len;
+    (kind, &data[start..start + len])
+}
+
+fn decrypt_outer(cipher: &OuterCipherConfig, sealed: &Sealed, mut data: Vec<u8>) -> Vec<u8> {
+    use cipher::{block_padding::Pkcs7, BlockModeDecrypt};
+    let (key, iv) = (&sealed.master_key, &sealed.iv);
+    match cipher {
+        OuterCipherConfig::ChaCha20 => chacha20::ChaCha20::new_from_slices(key, iv)
+            .unwrap()
+            .apply_keystream(&mut data),
+        OuterCipherConfig::AES256 => {
+            let cipher = cbc::Decryptor::<aes::Aes256>::new_from_slices(key, iv).unwrap();
+            data = cipher.decrypt_padded_vec::<Pkcs7>(&data).unwrap();
+        }
+        OuterCipherConfig::Twofish => {
+            let cipher = cbc::Decryptor::<twofish::Twofish>::new_from_slices(key, iv).unwrap();
+            data = cipher.decrypt_padded_vec::<Pkcs7>(&data).unwrap();
+        }
+        _ => unreachable!(),
+    }
+    data
+}
+
+enum InnerStream {
+    Plain,
+    Salsa20(Box<salsa20::Salsa20>),
+    ChaCha20(Box<chacha20::ChaCha20>),
+}
+
+impl InnerStream {
+    fn new(cipher: &InnerCipherConfig, key: &[u8]) -> Self {
+        match cipher {
+            InnerCipherConfig::Salsa20 => {
+                let iv = [0xE8, 0x30, 0x09, 0x4B, 0x97, 0x20, 0x5D, 0x2A];
+                InnerStream::Salsa20(Box::new(
+                    salsa20::Salsa20::new_from_slices(&&Sha256::digest(key), &iv).unwrap(),
+                ))
+            }
+            InnerCipherConfig::ChaCha20 => {
+                let hash = Sha512::digest(key);
+                InnerStream::ChaCha20(Box::new(
+                    chacha20::ChaCha20::new_from_slices(&hash[..32], &hash[32..44]).unwrap(),
+                ))
+            }
+            _ => InnerStream::Plain,
+        }
+    }
+
+    fn apply(&mut self, data: &mut [u8]) {
+        match self {
+            InnerStream::Plain => {}
+            InnerStream::Salsa20(cipher) => cipher.apply_keystream(data),
+            InnerStream::ChaCha20(cipher) => cipher.apply_keystream(data),
+        }
+    }
+}
+
+/// An XML document, one event a line, with its protected values decrypted. An entry keeps its fields and
+/// custom data in maps, and so does the list of deleted objects: a writer may put those in any order.
+fn xml_lines(xml: &[u8], stream: &mut InnerStream) -> Vec<String> {
+    struct Element {
+        start: String,
+        inside: Vec<(bool, String)>,
+    }
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut open = vec![Element {
+        start: String::new(),
+        inside: Vec::new(),
+    }];
+    loop {
+        let event = reader.read_event().unwrap();
+        let top = open.last_mut().unwrap();
+        match event {
+            Event::Eof => break,
+            Event::Start(start) => open.push(Element {
+                start: start[..].to_string(),
+                inside: Vec::new(),
+            }),
+            Event::Text(text) if top.start.contains("Protected=\"True\"") => {
+                let mut value = STANDARD.decode(&text[..]).unwrap();
+                stream.apply(&mut value);
+                top.inside.push((false, String::from_utf8(value).unwrap()));
+            }
+            Event::End(_) => {
+                let Element { start, mut inside } = open.pop().unwrap();
+                let any_order = ["String", "Binary", "Item", "DeletedObject"].contains(&&*start);
+                // These are next to each other in their parent, so the rest stays where it is.
+                inside.chunk_by_mut(|a, b| a.0 && b.0).for_each(<[_]>::sort);
+                let inside: Vec<_> = inside.into_iter().map(|(_, text)| text).collect();
+                let element = format!("<{start}>\n{}\n</{start}>", inside.join("\n"));
+                open.last_mut().unwrap().inside.push((any_order, element));
+            }
+            other => top.inside.push((false, format!("{other:?}"))),
+        }
+    }
+    let document: Vec<_> = open
+        .pop()
+        .unwrap()
+        .inside
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect();
+    document.join("\n").lines().map(str::to_string).collect()
 }
 
 /// What both readers say about a file, which has to be the same or in [`INTENDED`]. Returns true if

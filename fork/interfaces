@@ -163,5 +163,5 @@ fork-only  src/variant.rs                 the names that differ between the two 
 fork-only  tests/common/taken_apart.rs    takes a KDBX4 file apart, for tests of memory
 fork-only  tests/common/upstream_names.rs upstream's names, so that upstream's tests run with the feature
 fork-only  tests/fixtures_read.rs         KDF parameters and custom data of the fixtures
-fork-only  tests/same_as_upstream.rs      compares the two readers
+fork-only  tests/same_as_upstream.rs      compares the two readers and the two writers
 fork-only  upstream/Cargo.toml            this crate without the feature, for tests to compare with
