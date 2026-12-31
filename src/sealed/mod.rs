@@ -28,6 +28,7 @@ pub(crate) mod read;
 pub(crate) mod revealed;
 pub(crate) mod transformed_key;
 pub(crate) mod value;
+pub(crate) mod wiping;
 mod zeroed;
 
 #[cfg(feature = "_merge")]

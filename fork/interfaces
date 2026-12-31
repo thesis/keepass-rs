@@ -22,7 +22,7 @@
 fork-only  tests/transformed_key.rs       open and save with a captured key
 35         Cargo.toml                     the feature `sealed`; the workspace that has `sealed` and `upstream` in it; jiff for chrono; test dependencies
 5          src/config.rs                  `get_cipher` for the inner stream is only for upstream's reader; the size of a KDF seed is shared
-22         src/db/open.rs                 names the readers through src/variant.rs; two errors of the feature `sealed`
+25         src/db/open.rs                 names the readers through src/variant.rs; two errors of the feature `sealed`
 26         src/db/save.rs                 jiff DateTime; errors of the feature `sealed`
 8          src/format/kdbx4/dump.rs       the writer of the feature `sealed` takes the place of this one
 17         src/format/kdbx4/mod.rs        the feature `sealed` leaves some of this unused; test passwords read from a file
@@ -32,11 +32,14 @@ fork-only  tests/transformed_key.rs       open and save with a captured key
 ## Cancellable open
 
 fork-only  tests/cancel_open.rs           stops an open at every step
+20         src/crypt/ciphers.rs           keys and plaintext zeroed
 
 ## Protected values
 
 fork-only  src/format/xml_db/deferred.rs  keeps the protected values out of the document that serde reads
 fork-only  tests/no_plain_copies.rs       looks for secrets in the memory an open or a save frees
+5          src/crypt/kdf.rs               the memory of Argon2 zeroed
+5          src/key/yubikey.rs             zero the decoded challenge secret
 
 ## Sealed values
 
@@ -73,13 +76,14 @@ fork-only  .github/workflows/sealed-values.yml  tests the crate on each system i
 5          tests/spec_round_trip.rs       with `sealed`, upstream's names for tests
 fork-only  tests/low_lock_limit.rs        an open and a save under a limit of 64 kB of locked memory
 fork-only  tests/refused_memory.rs        refused memory is an error
+6          src/compression.rs             the feature `sealed` decompresses through src/sealed/wiping.rs
 7          src/crypt/mod.rs               an error of the feature `sealed`
 
 ## Header length checks
 
 fork-only  tests/malformed_headers.rs     truncated and mutated headers give errors
-90         src/format/kdb.rs              refuse short numbers and excess padding; KDF parameters without a key; seals passwords and attachments
-42         src/format/kdbx3.rs            refuse short header fields; KDF parameters without a key; protected values stay encrypted
+112        src/format/kdb.rs              refuse short numbers and excess padding; KDF parameters without a key; seals passwords and attachments; the test encrypts with cbc; keys and payload zeroed
+54         src/format/kdbx3.rs            refuse short header fields; KDF parameters without a key; protected values stay encrypted; payload and keys zeroed
 10         src/format/mod.rs              get_slice, a bounds-checked slice that cannot overflow; an error
 28         src/format/variant_dictionary.rs refuse short values
 
@@ -101,7 +105,7 @@ fork-only  src/test_credentials.rs        reads fixture passwords for the unit t
 fork-only  tests/resources/passwords.txt  the fixtures' passwords
 29         src/db/mod.rs                  unit tests read their passwords; the example reads and sets a protected value
 16         src/db/otp.rs                  unit tests read their passwords; an OTP record that cannot be opened is an error
-14         src/key/mod.rs                 unit tests read their passwords
+57         src/key/mod.rs                 unit tests read their passwords; the hash of a password and the parts of a key file zeroed
 10         tests/broken_files.rs          passwords read from the file
 76         tests/common/mod.rs            the password reader and random test passwords; jiff; with `sealed`, upstream's names for tests
 9          tests/empty_fields_preservation.rs passwords read from the file; with `sealed`, upstream's names for tests
@@ -151,6 +155,7 @@ fork-only  src/sealed/read.rs             refused memory in an error of any dept
 fork-only  src/sealed/revealed.rs         a value that is open
 fork-only  src/sealed/transformed_key.rs  TransformedKey and CapturedKdf
 fork-only  src/sealed/value.rs            Value, with protected values encrypted
+fork-only  src/sealed/wiping.rs           buffers and a stack that are zeroed after use
 fork-only  src/sealed/zeroed.rs           does not compile if a cipher or a hash keeps its key
 fork-only  src/variant.rs                 the names that differ between the two builds
 fork-only  tests/common/taken_apart.rs    takes a KDBX4 file apart, for tests of memory

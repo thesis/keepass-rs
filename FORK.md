@@ -359,15 +359,46 @@ decrypted payload, next to the XML that holds them. The crate for sealed
 values takes the payload apart in locked memory, and gives out the key and the
 protected attachments sealed.
 
-What still leaves copies in freed memory:
+A KDBX3 file is decrypted in ordinary memory. Its header has the inner stream
+key beside the payload, not encrypted, so that payload is as good as the
+values in it. A KDB file has no key stream at all. The buffers for both are
+zeroed on drop. `src/sealed/wiping.rs` (new) decompresses into a buffer whose
+old block is zeroed too when it grows. A gzip stream is reset before it is
+dropped, since miniz_oxide zeroes its window on a reset and not on a drop.
+That holds for `flate2`'s default backend. A build that turns on another one,
+such as zlib-rs, may keep it. The outer ciphers zero their state on drop,
+through the `zeroize` features of `aes`, `cbc` and `twofish`.
+`sealed/Cargo.toml` turns them on, and `src/sealed/zeroed.rs` does not compile
+without them.
 
-- The buffers that build a payload on save. They hold the inner stream key and
-  the protected attachments.
-- The keys that the password and the KDF give, and the parts of a key file.
-- The KDBX3 open. It shares the XML code, but its decrypted payload is in
-  plain vectors. The file's header carries the inner stream key beside it, not
-  encrypted, so that payload is as good as the values in it. The buffers that
-  decompress an attachment are plain too.
+## Derived keys
+
+Every key on the way from the password to the file opens the file, and so does
+the hash of the password. Up to the transformed key they are in ordinary
+memory. The parts of a key file, and the secret of a challenge, go through
+buffers that are zeroed, in both builds: `src/variant.rs` has the functions
+that read and decode them. With the feature, the transformed key of a KDBX4
+file goes to locked memory. When a file is opened, every key after it is there
+from the start.
+
+The hash and HMAC crates copy a key into their stack frames.
+`wipe_stack_after` in `src/sealed/wiping.rs` runs the KDF, and the whole open
+of a KDB or KDBX3 file, and then zeroes the stack below it. That covers the
+keys in those functions as well. The depth is measured: under 8 KiB in a
+release build, and over 100 in a debug build, where Argon2 has large frames. A
+build with neither optimization nor debug assertions gets the release depth,
+which is too little for Argon2 there.
+
+`tests/no_plain_copies.rs` searches freed memory and the used stack for every
+one of these keys, after an open of a KDBX4 file and one that fails.
+
+What still leaves a copy in freed memory or on the stack:
+
+- Argon2's working memory, which `rust-argon2` does not zero. The last blocks
+  give the transformed key.
+- The save of a KDBX4 file. It makes the keys that follow the transformed key
+  in ordinary memory, and its buffers have the inner stream key and the
+  protected attachments.
 
 ## Sealed values
 

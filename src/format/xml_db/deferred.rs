@@ -23,11 +23,11 @@ use super::{
     KeePassFile, ParseXmlError,
 };
 use crate::{
-    compression::{Compression, GZipCompression},
     crypt::CryptographyError,
     db::{Database, Value, ValueError},
     sealed::{
         cancel::{Cancel, CancellableSlice, Cancelled, CHUNK},
+        wiping::gunzip,
         InnerCipher,
     },
 };
@@ -210,7 +210,7 @@ impl ProtectedValues {
         };
         // A self-closing element carries no gzip stream even when marked Compressed.
         if is_compressed && !data.is_empty() {
-            data = GZipCompression.decompress(&data)?.into();
+            data = gunzip(&data)?;
         }
         let data = mem::take(&mut *data);
         if is_protected {

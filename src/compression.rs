@@ -37,6 +37,11 @@ impl Compression for GZipCompression {
         encoder.finish()?;
         Ok(res)
     }
+    #[cfg(feature = "sealed")]
+    fn decompress(&self, in_buffer: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+        Ok(std::mem::take(&mut *crate::sealed::wiping::gunzip(in_buffer)?))
+    }
+    #[cfg(not(feature = "sealed"))]
     fn decompress(&self, in_buffer: &[u8]) -> Result<Vec<u8>, std::io::Error> {
         let mut res = Vec::new();
         let mut decoder = GzDecoder::new(in_buffer);

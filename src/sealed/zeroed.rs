@@ -9,4 +9,6 @@ const _: () = {
     // These hash keys.
     zeroed_on_drop::<sha2::Sha256>();
     zeroed_on_drop::<sha2::Sha512>();
+    zeroed_on_drop::<cbc::Decryptor<aes::Aes256>>();
+    zeroed_on_drop::<cbc::Decryptor<twofish::Twofish>>();
 };

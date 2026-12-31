@@ -10,6 +10,8 @@ use salsa20::{
     Salsa20,
 };
 
+use zeroize::Zeroizing;
+
 use crate::crypt::{calculate_sha256, CryptographyError};
 
 pub(crate) trait Cipher {
@@ -34,14 +36,14 @@ pub(crate) trait Cipher {
 type Aes256CbcEncryptor = cbc::Encryptor<Aes256>;
 type Aes256CbcDecryptor = cbc::Decryptor<Aes256>;
 pub(crate) struct AES256Cipher {
-    key: Vec<u8>,
+    key: Zeroizing<Vec<u8>>,
     iv: Vec<u8>,
 }
 
 impl AES256Cipher {
     pub(crate) fn new(key: &[u8], iv: &[u8]) -> Result<Self, CryptographyError> {
         Ok(AES256Cipher {
-            key: Vec::from(key),
+            key: Vec::from(key).into(),
             iv: Vec::from(iv),
         })
     }
@@ -57,7 +59,7 @@ impl Cipher for AES256Cipher {
         Ok(ciphertext)
     }
     fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptographyError> {
-        let mut out = vec![0; ciphertext.len()];
+        let mut out = Zeroizing::new(vec![0; ciphertext.len()]);
 
         let cipher = Aes256CbcDecryptor::new_from_slices(&self.key[..], &self.iv[..])?;
 
@@ -65,7 +67,7 @@ impl Cipher for AES256Cipher {
 
         out.truncate(len);
 
-        Ok(out)
+        Ok(std::mem::take(&mut *out))
     }
 
     #[cfg(feature = "save_kdbx4")]
@@ -83,14 +85,14 @@ impl Cipher for AES256Cipher {
 type TwofishCbcEncryptor = cbc::Encryptor<twofish::Twofish>;
 type TwofishCbcDecryptor = cbc::Decryptor<twofish::Twofish>;
 pub(crate) struct TwofishCipher {
-    key: Vec<u8>,
+    key: Zeroizing<Vec<u8>>,
     iv: Vec<u8>,
 }
 
 impl TwofishCipher {
     pub(crate) fn new(key: &[u8], iv: &[u8]) -> Result<Self, CryptographyError> {
         Ok(TwofishCipher {
-            key: Vec::from(key),
+            key: Vec::from(key).into(),
             iv: Vec::from(iv),
         })
     }
@@ -109,9 +111,9 @@ impl Cipher for TwofishCipher {
     fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptographyError> {
         let cipher = TwofishCbcDecryptor::new_from_slices(&self.key, &self.iv)?;
 
-        let mut buf = ciphertext.to_vec();
+        let mut buf = Zeroizing::new(ciphertext.to_vec());
         cipher.decrypt_padded::<twofish::cipher::block_padding::Pkcs7>(&mut buf)?;
-        Ok(buf)
+        Ok(std::mem::take(&mut *buf))
     }
 
     #[cfg(feature = "save_kdbx4")]

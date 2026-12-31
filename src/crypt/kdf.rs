@@ -84,7 +84,7 @@ impl Kdf for Argon2Kdf {
             version: self.version,
         };
 
-        let key = argon2::hash_raw(composite_key, &self.salt, &config)?;
+        let key = zeroize::Zeroizing::new(argon2::hash_raw(composite_key, &self.salt, &config)?);
 
         key.as_slice()
             .try_into()
