@@ -12,11 +12,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use cbc::cipher::block_padding::Pkcs7;
-use cbc::cipher::BlockModeEncrypt;
+use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt};
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use flate2::write::GzEncoder;
 use hmac::{Hmac, KeyInit, Mac};
-use sealed_values::{Cipher, Encoding, FileKeys, OuterCipher};
+use sealed_values::{Cipher, Encoding, FileKeys, NewAttachment, OuterCipher, PayloadWriter};
 use sealed_values::{SealedValue, StreamKey, StreamWriter};
 use sha2::{Digest, Sha256, Sha512};
 use shrouded::{Expose, ExposeMut, ShroudedBytes};
@@ -24,14 +24,15 @@ use shrouded::{Expose, ExposeMut, ShroudedBytes};
 const VALUE: usize = 40;
 const PREFIX: &[u8] = b"prefix";
 const AT: u64 = 1000;
-/// The pipe of a child besides its input.
+/// The two pipes of a child besides its input.
 const FROM_PARENT: i32 = 19;
-/// Of the file that is read.
+const TO_PARENT: i32 = 20;
+/// Of the files that are read. A new one gets its own.
 const SEED: &[u8] = b"a seed";
 const IV: [u8; 16] = [5; 16];
 const XML: &[u8] = b"<xml>some text, some more text</xml>";
 const HEADER: &[u8] = b"a header";
-const ALL: [&str; 15] = [
+const ALL: [&str; 16] = [
     "ordinary",
     "scrubbed",
     "leak",
@@ -47,6 +48,7 @@ const ALL: [&str; 15] = [
     "check_header",
     "read_blocks",
     "read_payload",
+    "write",
 ];
 /// The same work without this crate, to see that the tracer finds it.
 const CONTROLS: [&str; 2] = ["ordinary", "scrubbed"];
@@ -142,11 +144,14 @@ fn child(operation: &str) {
     let (transformed, plain) = rest.split_at_mut(32);
     let transformed: &[u8; 32] = (&*transformed).try_into().unwrap();
     let mut sealed = [0u8; VALUE];
-    // SAFETY: the parent gave this process the pipe, and nothing else uses it.
-    let mut from_parent = unsafe { std::fs::File::from_raw_fd(FROM_PARENT) };
+    // SAFETY: the parent gave this process both, and nothing else uses them.
+    let (mut from_parent, mut to_parent) = unsafe {
+        (
+            std::fs::File::from_raw_fd(FROM_PARENT),
+            std::fs::File::from_raw_fd(TO_PARENT),
+        )
+    };
     from_parent.read_exact(&mut sealed).unwrap();
-    let mut mac = [0u8; 32];
-    from_parent.read_exact(&mut mac).unwrap();
     let mut signed = Vec::new();
     from_parent.read_to_end(&mut signed).unwrap();
 
@@ -167,6 +172,17 @@ fn child(operation: &str) {
     keep.sha256(b"").unwrap();
     out.expose_mut().copy_from_slice(&sealed);
 
+    let secret = SealedValue::seal(plain).unwrap();
+    let new_writer = || PayloadWriter::new(transformed, OuterCipher::Aes256, Some(Cipher::ChaCha20)).unwrap();
+    let write = |writer: PayloadWriter| {
+        let secret = NewAttachment::Sealed(&secret);
+        let mac = writer.header_mac(HEADER).unwrap();
+        (mac, writer.write(true, &[secret], XML).unwrap())
+    };
+    let new = new_writer();
+    let seed = new.seed().to_vec();
+    let (mac, _) = write(new);
+    let keys = FileKeys::new(&seed, transformed).unwrap();
     let encoding = Encoding {
         cipher: OuterCipher::Aes256,
         iv: &IV,
@@ -175,6 +191,10 @@ fn child(operation: &str) {
     let of_parent = FileKeys::new(SEED, transformed).unwrap();
     let contents = of_parent.read_blocks(&signed, &|| true).unwrap();
     let read = || of_parent.read_payload(encoding, &contents, &|| true).unwrap();
+    let mut made = Vec::new();
+    if operation == "write" {
+        drop(read());
+    }
 
     clear_the_stack();
     stop();
@@ -200,12 +220,20 @@ fn child(operation: &str) {
             black_box(value.sha256(PREFIX).unwrap());
         }
         "file_keys" => drop(black_box(FileKeys::new(SEED, transformed).unwrap())),
-        "check_header" => assert!(of_parent.check_header(HEADER, &mac).unwrap()),
+        "check_header" => assert!(keys.check_header(HEADER, &mac).unwrap()),
         "read_blocks" => drop(black_box(of_parent.read_blocks(&signed, &|| true).unwrap())),
         "read_payload" => drop(black_box(read())),
+        "write" => {
+            let writer = new_writer();
+            made.extend(writer.seed());
+            made.extend(writer.iv());
+            made.extend(write(writer).1);
+        }
         other => panic!("{other}"),
     }
     stop();
+    // For the parent, which learns the new keys from the file.
+    to_parent.write_all(&made).unwrap();
     drop((keep, value, other, broken, writer));
     std::process::exit(0);
 }
@@ -250,7 +278,6 @@ struct Secrets {
     contents: Vec<u8>,
     /// The same in blocks with their MACs.
     signed: Vec<u8>,
-    header_mac: Vec<u8>,
     pieces: Pieces,
 }
 
@@ -336,16 +363,32 @@ fn signed(transformed: &[u8], contents: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The MAC of the file's header.
-fn header_mac(transformed: &[u8]) -> Vec<u8> {
-    let mac = Sha512::digest([SEED, transformed, &[1]].concat());
-    let key = Sha512::digest([&u64::MAX.to_le_bytes(), &mac[..]].concat());
-    let mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
-    mac.chain_update(HEADER).finalize().into_bytes().to_vec()
-}
-
 fn field(kind: u8, data: &[u8]) -> Vec<u8> {
     [&[kind][..], &(data.len() as u32).to_le_bytes(), data].concat()
+}
+
+/// The secrets of a file that a child wrote, which it sent with its seed and
+/// its IV in front.
+fn pieces_of_new_file(made: &[u8], transformed: &[u8], plain: &[u8]) -> Pieces {
+    let mut pieces = HashMap::new();
+    let (seed, rest) = made.split_at(32);
+    let (iv, blocks) = rest.split_at(16);
+    let outer = add_file_keys(&mut pieces, seed, transformed);
+    // One block, and the empty one.
+    let contents = &blocks[36..blocks.len() - 36];
+    let zipped = cbc::Decryptor::<aes::Aes256>::new_from_slices(&outer, iv)
+        .unwrap()
+        .decrypt_padded_vec::<Pkcs7>(contents)
+        .unwrap();
+    let mut payload = Vec::new();
+    flate2::read::GzDecoder::new(&zipped[..])
+        .read_to_end(&mut payload)
+        .unwrap();
+    let inner = &payload[14..78];
+    assert!(payload[78..].starts_with(&field(3, &[&[1], plain].concat())));
+    add(&mut pieces, inner, "inner key");
+    add(&mut pieces, &Sha512::digest(inner), "stream key");
+    pieces
 }
 
 fn secrets() -> Secrets {
@@ -400,7 +443,6 @@ fn secrets() -> Secrets {
     }
     Secrets {
         signed: signed(&transformed, &contents),
-        header_mac: header_mac(&transformed),
         inner,
         transformed,
         plain,
@@ -456,6 +498,9 @@ struct Run {
     whole: Vec<Whole>,
     /// Every change to ordinary memory.
     writes: Vec<Write>,
+    /// The same with 7 bytes more on each side, for keys that are not known
+    /// until the end.
+    around: Vec<Vec<u8>>,
     /// What was found, with the first and last step it was there.
     found: BTreeMap<&'static str, (usize, usize, usize)>,
     left_in_memory: Vec<&'static str>,
@@ -637,7 +682,8 @@ fn take_a_step(pid: i32) -> Option<usize> {
 
 fn trace(operation: &str, s: &Secrets) -> Run {
     let (sealed_read, mut sealed_write) = std::io::pipe().unwrap();
-    let from = sealed_read.as_raw_fd();
+    let (mut made_read, made_write) = std::io::pipe().unwrap();
+    let (from, to) = (sealed_read.as_raw_fd(), made_write.as_raw_fd());
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args(["child", operation])
@@ -653,8 +699,9 @@ fn trace(operation: &str, s: &Secrets) -> Run {
     // SAFETY: only system calls that are safe between fork and exec.
     unsafe {
         command.pre_exec(move || {
-            // It stays open past the exec, which the other does not.
+            // They stay open past the exec, which the others do not.
             libc::dup2(from, FROM_PARENT);
+            libc::dup2(to, TO_PARENT);
             // The same addresses in both runs.
             libc::personality(libc::ADDR_NO_RANDOMIZE as libc::c_ulong);
             libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0);
@@ -668,9 +715,8 @@ fn trace(operation: &str, s: &Secrets) -> Run {
     pipe.write_all(&s.transformed).unwrap();
     pipe.write_all(&s.plain).unwrap();
     sealed_write.write_all(&s.sealed).unwrap();
-    sealed_write.write_all(&s.header_mac).unwrap();
     sealed_write.write_all(&s.signed).unwrap();
-    drop(sealed_write);
+    drop((sealed_write, made_write));
 
     wait(pid); // the exec
     fix_random_bytes(pid);
@@ -689,6 +735,7 @@ fn trace(operation: &str, s: &Secrets) -> Run {
         again: 0,
         whole: vec![memory.whole(0)],
         writes: Vec::new(),
+        around: Vec::new(),
         found: BTreeMap::new(),
         left_in_memory: Vec::new(),
         left_in_registers: Vec::new(),
@@ -725,6 +772,7 @@ fn trace(operation: &str, s: &Secrets) -> Run {
                 bytes: memory.now[from..to].to_vec(),
             });
             let around = from.saturating_sub(7)..(to + 7).min(memory.now.len());
+            run.around.push(memory.now[around.clone()].to_vec());
             look(&s.pieces, &memory.now[around], &mut |what| {
                 let seen = run.found.entry(what).or_insert((step, step, 0));
                 seen.1 = step;
@@ -735,6 +783,23 @@ fn trace(operation: &str, s: &Secrets) -> Run {
     let registers = processor::registers(pid);
     look(&s.pieces, &memory.now, &mut |w| run.left_in_memory.push(w));
     look(&s.pieces, &registers, &mut |w| run.left_in_registers.push(w));
+    if operation == "write" {
+        // It runs into the trap, goes on after it, and sends the file.
+        ptrace(libc::PTRACE_CONT, pid, 0);
+        assert_eq!(wait(pid), libc::SIGTRAP, "the last stop");
+        processor::pass_the_trap(pid);
+        ptrace(libc::PTRACE_CONT, pid, 0);
+        let mut made = Vec::new();
+        made_read.read_to_end(&mut made).unwrap();
+        let pieces = pieces_of_new_file(&made, &s.transformed, &s.plain);
+        for (i, around) in run.around.iter().enumerate() {
+            look(&pieces, around, &mut |what| {
+                run.found.entry(what).or_insert((i, i, 0)).2 += 1;
+            });
+        }
+        look(&pieces, &memory.now, &mut |w| run.left_in_memory.push(w));
+        look(&pieces, &registers, &mut |w| run.left_in_registers.push(w));
+    }
     for left in [&mut run.left_in_memory, &mut run.left_in_registers] {
         left.sort_unstable();
         left.dedup();
@@ -786,37 +851,45 @@ fn parent(operation: &str) -> bool {
         });
         starts_a.iter().any(|at| starts_b.contains(at))
     };
-    print!("   writes to ordinary memory: {}. ", a.writes.len());
-    let same = match compare(&a, &b) {
-        Err(why) => {
-            println!("With another secret it goes another way: {why}");
-            false
-        }
-        Ok(differ) => {
-            // Ciphertext is no secret either. It goes to one place of the
-            // value's length.
-            let lowest = differ.iter().map(|d| d.address).min().unwrap_or_default();
-            let is_ciphertext = |d: &Difference| d.address + d.bytes[0].len() as u64 <= lowest + VALUE as u64;
-            let is_result = |d: &Difference| match operation {
-                "sha256" => is_part(d, [&hash_a, &hash_b]),
-                // What is in the blocks is still encrypted.
-                "read_blocks" => is_part(d, [&first.contents, &second.contents]),
-                "seal" | "append" | "read_payload" => is_ciphertext(d),
-                _ => false,
-            };
-            let (results, unexplained): (Vec<_>, Vec<_>) = differ.iter().partition(|d| is_result(d));
-            println!(
-                "With another secret {} differ, {} not by what it returns",
-                differ.len(),
-                unexplained.len()
-            );
-            let is_control = CONTROLS.contains(&operation) || operation == LEAK;
-            let most = if is_control { 3 } else { usize::MAX };
-            for d in results.iter().take(3).chain(unexplained.iter().take(most)) {
-                let [a, b] = &d.bytes;
-                println!("      step {}, {:x}: {a:02x?} / {b:02x?}", d.step, d.address);
+    let same = if operation == "write" {
+        // All of a new file is other ciphertext. Not even its length is the
+        // same, and so the steps are not.
+        println!("   writes to ordinary memory: {}, not compared", a.writes.len());
+        true
+    } else {
+        print!("   writes to ordinary memory: {}. ", a.writes.len());
+        match compare(&a, &b) {
+            Err(why) => {
+                println!("With another secret it goes another way: {why}");
+                false
             }
-            unexplained.is_empty()
+            Ok(differ) => {
+                // Ciphertext is no secret either. It goes to one place of the
+                // value's length.
+                let lowest = differ.iter().map(|d| d.address).min().unwrap_or_default();
+                let is_ciphertext =
+                    |d: &Difference| d.address + d.bytes[0].len() as u64 <= lowest + VALUE as u64;
+                let is_result = |d: &Difference| match operation {
+                    "sha256" => is_part(d, [&hash_a, &hash_b]),
+                    // What is in the blocks is still encrypted.
+                    "read_blocks" => is_part(d, [&first.contents, &second.contents]),
+                    "seal" | "append" | "read_payload" => is_ciphertext(d),
+                    _ => false,
+                };
+                let (results, unexplained): (Vec<_>, Vec<_>) = differ.iter().partition(|d| is_result(d));
+                println!(
+                    "With another secret {} differ, {} not by what it returns",
+                    differ.len(),
+                    unexplained.len()
+                );
+                let is_control = CONTROLS.contains(&operation) || operation == LEAK;
+                let most = if is_control { 3 } else { usize::MAX };
+                for d in results.iter().take(3).chain(unexplained.iter().take(most)) {
+                    let [a, b] = &d.bytes;
+                    println!("      step {}, {:x}: {a:02x?} / {b:02x?}", d.step, d.address);
+                }
+                unexplained.is_empty()
+            }
         }
     };
     let clean = [&a, &b]
@@ -1143,6 +1216,7 @@ mod tests {
                 bytes: old.to_vec(),
             }],
             writes: Vec::new(),
+            around: Vec::new(),
             found: BTreeMap::new(),
             left_in_memory: Vec::new(),
             left_in_registers: Vec::new(),

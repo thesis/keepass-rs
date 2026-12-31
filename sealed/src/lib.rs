@@ -143,10 +143,15 @@
 //!                                                               StreamKey
 //! ```
 //!
-//! The inner key and the attachments that the file marks as protected go from
-//! one encryption to the other in locked memory. The XML comes out as it is:
-//! its protected values are still encrypted under the inner key. The other
-//! parts of the XML, such as titles, are not secrets to this crate.
+//! [`PayloadWriter`] makes the keys of a new file, and writes it. In both
+//! directions the inner key and the attachments that a file marks as
+//! protected go from one encryption to the other in locked memory. The XML
+//! comes out as it is: its protected values are still encrypted under the
+//! inner key. The other parts of the XML, such as titles, are not secrets to
+//! this crate.
+//!
+//! A protected attachment is not compressed in a new file, because the
+//! compressor would need about 300 kB of locked memory.
 //!
 //! # How much locked memory it needs
 //!
@@ -157,9 +162,10 @@
 //! decompressor refers to. So 128 kB are enough for one file at a time.
 //!
 //! 64 kB is the limit for a process on Linux before 5.16, and in some
-//! containers. That is enough to read a file that is not compressed. Reading a
-//! compressed file returns [`Error::Memory`], or takes ordinary memory after
-//! [`allow_ordinary_memory`]. `ulimit -l` shows the limit.
+//! containers. That is enough to write a file, and to read one that is not
+//! compressed. Reading a compressed file returns [`Error::Memory`], or takes
+//! ordinary memory after [`allow_ordinary_memory`]. `ulimit -l` shows the
+//! limit.
 //!
 //! # Errors
 //!
@@ -202,6 +208,7 @@ mod kept;
 mod keys;
 mod read;
 mod value;
+mod write;
 
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -210,6 +217,7 @@ pub use keys::FileKeys;
 pub use read::{Attachment, Encoding, OuterCipher, Payload};
 pub use shrouded::{Policy, ShroudError, ShroudedBytes, ShroudedString};
 pub use value::{Cipher, SealedValue, StreamKey, StreamWriter};
+pub use write::{NewAttachment, PayloadWriter};
 
 /// What keeps a build's secrets out of ordinary memory.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -291,6 +299,9 @@ pub enum Error {
     /// The protected values are encrypted with a cipher that is not known.
     #[error("unknown inner cipher {0}")]
     InnerCipher(u32),
+    /// The format has 32 bits for a length.
+    #[error("an attachment is too long for the file")]
+    TooLong,
 }
 
 /// Whether a call may use ordinary memory when it cannot have locked memory.
