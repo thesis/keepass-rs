@@ -172,7 +172,7 @@ pub(crate) mod tests {
     }
 
     /// Blocks of these lengths, made the plain way, and what is in them.
-    pub(crate) fn blocks(lengths: &[usize]) -> (Vec<u8>, Vec<u8>) {
+    fn blocks(lengths: &[usize]) -> (Vec<u8>, Vec<u8>) {
         let (mut stream, mut all) = (Vec::new(), Vec::new());
         for (i, &len) in (0u64..).zip(lengths) {
             let block: Vec<u8> = (0..len).map(|n| (n * 7 + i as usize) as u8).collect();

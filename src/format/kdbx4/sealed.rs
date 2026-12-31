@@ -1,5 +1,5 @@
-//! Reads KDBX4 with `sealed-values`: keys, protected values and what they are decrypted from stay in
-//! locked memory. It writes KDBX4 in ordinary memory.
+//! Reads and writes KDBX4 with `sealed-values`: keys, protected values and what they are decrypted
+//! from stay in locked memory.
 //!
 //! Downstream fork addition; see `FORK.md`. It takes the place of `decrypt_kdbx4`, `parse_kdbx4` and
 //! `dump_kdbx4` in parse.rs and dump.rs. The outer header is still read and written there.
@@ -22,23 +22,9 @@ use crate::{
     TransformedKey,
 };
 #[cfg(feature = "save_kdbx4")]
-use crate::{
-    db::DatabaseSaveError,
-    format::{
-        hmac_block_stream::{get_hmac_block_key, write_hmac_block_stream, HMAC_KEY_END},
-        io::WriteLengthTaggedExt,
-        kdbx4::{
-            HEADER_MASTER_SEED_SIZE, INNER_HEADER_BINARY_ATTACHMENTS, INNER_HEADER_END,
-            INNER_HEADER_RANDOM_STREAM_ID, INNER_HEADER_RANDOM_STREAM_KEY,
-        },
-        xml_db::deferred::to_xml,
-    },
-    sealed::Protector,
-};
+use crate::{db::DatabaseSaveError, format::xml_db::deferred::to_xml, sealed::Protector};
 #[cfg(feature = "save_kdbx4")]
-use sealed_values::StreamWriter;
-#[cfg(feature = "save_kdbx4")]
-use shrouded::Expose as _;
+use sealed_values::{NewAttachment, PayloadWriter};
 #[cfg(feature = "save_kdbx4")]
 use std::io::Write;
 
@@ -317,8 +303,8 @@ fn check_version(db: &Database) -> Result<(), DatabaseSaveError> {
 }
 
 /// Shared dump body: write the database under the given KDF seed and the key
-/// derived with it. The fresh per-save randomness (master seed, outer IV,
-/// inner stream key) is generated here, on every path.
+/// derived with it. `PayloadWriter` generates the fresh per-save randomness
+/// (master seed, outer IV, inner stream key), on every path.
 ///
 /// Nothing is written to `writer` before the whole file is ready.
 #[cfg(feature = "save_kdbx4")]
@@ -328,14 +314,11 @@ fn write_file(
     transformed_key: &TransformedKey,
     writer: &mut dyn Write,
 ) -> Result<(), DatabaseSaveError> {
-    let mut master_seed = vec![0; HEADER_MASTER_SEED_SIZE];
-    getrandom::fill(&mut master_seed)?;
-
-    let mut outer_iv = vec![0; db.config.outer_cipher_config.get_iv_size()];
-    getrandom::fill(&mut outer_iv)?;
-
-    let inner_cipher = db.config.inner_cipher_config.cipher();
-    let mut inner_stream = inner_cipher.map(StreamWriter::new).transpose()?;
+    let mut payload = PayloadWriter::new(
+        transformed_key.as_bytes(),
+        db.config.outer_cipher_config.cipher(),
+        db.config.inner_cipher_config.cipher(),
+    )?;
 
     // dump the outer header - need to buffer so that SHA256 can be computed
     let mut header_data = Vec::new();
@@ -345,8 +328,8 @@ fn write_file(
     KDBX4OuterHeader {
         outer_cipher_config: db.config.outer_cipher_config.clone(),
         compression_config: db.config.compression_config.clone(),
-        master_seed: master_seed.clone(),
-        outer_iv: outer_iv.clone(),
+        master_seed: payload.seed().to_vec(),
+        outer_iv: payload.iv().to_vec(),
         kdf_config: db.config.kdf_config.clone(),
         kdf_seed: kdf_seed.to_vec(),
         public_custom_data: db.config.public_custom_data.clone(),
@@ -354,43 +337,21 @@ fn write_file(
     .dump(&mut header_data)?;
 
     let header_sha256 = crypt::calculate_sha256(&[&header_data]);
-
-    let key = transformed_key.as_bytes();
-    let master_key = crypt::calculate_sha256(&[&master_seed, key]);
-    let hmac_key = crypt::calculate_sha512(&[&master_seed, key, &HMAC_KEY_END]);
-    #[allow(clippy::expect_used)] // HMAC key is always correctly sized, so this can't fail
-    let header_hmac = crypt::calculate_hmac(&[&header_data], &get_hmac_block_key(u64::MAX, &hmac_key))
-        .expect("HMAC key always correctly sized");
+    let header_hmac = payload.header_mac(&header_data)?;
 
     // convert database to XML and header attachments
-    let xml = to_xml(db, &mut Protector(inner_stream.as_mut()))?;
+    let xml = to_xml(db, &mut Protector(payload.stream()))?;
+    let attachments: Vec<_> = db
+        .attachments_in_order()
+        .into_iter()
+        .map(|data| match data {
+            Value::Unprotected(data) => NewAttachment::Plain(data),
+            Value::Protected(data) => NewAttachment::Sealed(data),
+        })
+        .collect();
 
-    // dump inner header into buffer
-    let mut payload = Vec::new();
-    payload.write_all(&[INNER_HEADER_RANDOM_STREAM_ID])?;
-    payload.write_with_len(&db.config.inner_cipher_config.dump().to_le_bytes())?;
-    payload.write_all(&[INNER_HEADER_RANDOM_STREAM_KEY])?;
-    match &inner_stream {
-        Some(stream) => payload.write_with_len(stream.inner_key().expose())?,
-        None => payload.write_with_len(&[0])?,
-    }
-    for attachment in db.attachments_in_order() {
-        let is_protected = u8::from(attachment.is_protected());
-        payload.write_all(&[INNER_HEADER_BINARY_ATTACHMENTS])?;
-        payload.write_with_len(&[&[is_protected], &attachment.reveal()?[..]].concat())?;
-    }
-    payload.write_all(&[INNER_HEADER_END])?;
-    payload.write_with_len(&[])?;
-    payload.extend_from_slice(&xml);
-
-    let compression = db.config.compression_config.get_compression();
-    let payload = compression.compress(&payload)?;
-    let payload = db
-        .config
-        .outer_cipher_config
-        .get_cipher(&master_key, &outer_iv)?
-        .encrypt(&payload)?;
-    let blocks = write_hmac_block_stream(&payload, &hmac_key);
+    let gzip = db.config.compression_config == CompressionConfig::GZip;
+    let blocks = payload.write(gzip, &attachments, &xml)?;
 
     // write out header, header hash and HMAC, and the payload
     for part in [&header_data[..], &header_sha256, &header_hmac, &blocks] {

@@ -47,3 +47,10 @@ path = "fuzz_targets/read_blocks.rs"
 required-features = ["targets"]
 test = false
 doc = false
+
+[[bin]]
+name = "write_read"
+path = "fuzz_targets/write_read.rs"
+required-features = ["targets"]
+test = false
+doc = false

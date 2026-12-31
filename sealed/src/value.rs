@@ -393,6 +393,13 @@ impl SealedValue {
         (0..).step_by(PIECE).zip(self.bytes.chunks(PIECE))
     }
 
+    /// Decrypts what starts `skip` bytes into the value, as much as `to` has
+    /// room for. Call it in [`run_and_wipe`] only.
+    pub(crate) fn open_into(&self, skip: usize, to: &mut [u8]) -> Result<(), Failed> {
+        copy(to, self.bytes.split_at_checked(skip).ok_or(Failed::StreamEnd)?.1);
+        self.key.apply(self.place, skip, to)
+    }
+
     /// Decrypts one of the [`pieces`](Self::pieces) into `to`. Call it in
     /// [`run_and_wipe`] only.
     fn open<'a>(&self, (skip, piece): (usize, &[u8]), to: &'a mut [u8; PIECE]) -> Result<&'a mut [u8], Failed> {
@@ -465,6 +472,10 @@ impl StreamWriter {
             key,
             at: 0,
         })
+    }
+
+    pub(crate) fn cipher(&self) -> Cipher {
+        self.key.cipher
     }
 
     /// The key as the file's inner header stores it. The inner header is
@@ -759,7 +770,7 @@ pub(crate) mod tests {
     #[cfg(not(any(miri, target_arch = "wasm32")))]
     fn no_operation_uses_a_third_of_its_stack() {
         use crate::keys::tests::{SEED, TRANSFORMED};
-        use crate::{backend::DEEPEST, FileKeys, SIZE};
+        use crate::{backend::DEEPEST, FileKeys, NewAttachment, PayloadWriter, SIZE};
         let mut most = 0;
         let mut measure = |name: &str, work: &mut dyn FnMut()| {
             DEEPEST.set(0);
@@ -811,6 +822,17 @@ pub(crate) mod tests {
                 let (encoding, data) = crate::read::tests::sample_file(cipher, gzip);
                 measure(&format!("read {cipher:?} {gzip}"), &mut || {
                     drop(keys.read_payload(encoding, &data, &|| true).unwrap())
+                });
+            }
+        }
+        let sealed = SealedValue::seal(&plain).unwrap();
+        for cipher in crate::read::tests::CIPHERS {
+            for gzip in [false, true] {
+                measure(&format!("write {cipher:?} {gzip}"), &mut || {
+                    let writer = PayloadWriter::new(TRANSFORMED, cipher, Some(Cipher::ChaCha20)).unwrap();
+                    writer.header_mac(b"header").unwrap();
+                    let secret = NewAttachment::Sealed(&sealed);
+                    writer.write(gzip, &[secret], &plain).unwrap();
                 });
             }
         }

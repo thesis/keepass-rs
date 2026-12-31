@@ -11,14 +11,11 @@
 
 use std::collections::HashMap;
 use std::hint::black_box;
-use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use cbc::cipher::{block_padding::Pkcs7, BlockModeEncrypt};
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
-use hmac::Mac;
 use sha2::{Digest, Sha512};
 use shrouded::{Expose, ExposeMut, Policy, ShroudedBytes};
 
@@ -26,7 +23,7 @@ use super::stack::tests::{child, BEFORE_THE_END};
 use super::stack::LockedStack;
 use crate::value::fill_random;
 use crate::value::tests::INPUTS;
-use crate::{Attachment, Encoding, FileKeys, OuterCipher};
+use crate::{Attachment, Encoding, FileKeys, NewAttachment, OuterCipher, PayloadWriter};
 use crate::{Cipher, SealedValue, StreamKey, StreamWriter};
 
 /// Bytes at the start and end of a buffer that the next one has again, so
@@ -638,110 +635,6 @@ fn round_keys(key: &[u8]) -> [u8; 240] {
     out
 }
 
-/// The contents of a file, encrypted under `keys` the plain way. They have the
-/// inner key and the plaintext of `secrets`, the latter as a protected
-/// attachment. All of it is made in locked memory.
-fn contents(secrets: &Secrets, keys: &FileKeys, encoding: Encoding<'_>, xml: &[u8]) -> Vec<u8> {
-    let xml_out = if encoding.gzip {
-        let mut to = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-        to.write_all(xml).unwrap();
-        to.finish().unwrap()
-    } else {
-        xml.to_vec()
-    };
-    let (inner, plain) = (secrets.inner.expose(), secrets.plain.expose());
-    let (inner_len, plain_len) = (inner.len() as u32, plain.len() as u32 + 1);
-    let header: [&[u8]; 9] = [
-        &[1, 4, 0, 0, 0, 3, 0, 0, 0],
-        &[2],
-        &inner_len.to_le_bytes(),
-        inner,
-        &[3],
-        &plain_len.to_le_bytes(),
-        &[1],
-        plain,
-        &[0; 5],
-    ];
-    let header_len: usize = header.iter().map(|part| part.len()).sum();
-    // The secrets are in a block of gzip that is not compressed.
-    let stored = header_len as u16;
-    let size = ((header_len + xml.len()) as u32).to_le_bytes();
-    let front = [
-        &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 0][..],
-        &stored.to_le_bytes(),
-        &(!stored).to_le_bytes(),
-    ]
-    .concat();
-    let front = if encoding.gzip { &front[..] } else { &[] };
-    let end = if encoding.gzip { 8 } else { 0 };
-    let len = front.len() + header_len + xml_out.len() + end;
-
-    let new = ShroudedBytes::new_with_policy(len + 16, Policy::Strict, |_| {});
-    let mut buffer = new.unwrap();
-    let mut out = vec![0; len + 16];
-    let mut out_len = 0;
-    let make = || {
-        let to = buffer.expose_mut();
-        let mut at = 0;
-        let mut hash = crc32fast::Hasher::new();
-        header.iter().for_each(|part| hash.update(part));
-        hash.update(xml);
-        let crc = hash.finalize().to_le_bytes();
-        let end: [&[u8]; 2] = if encoding.gzip { [&crc, &size] } else { [&[], &[]] };
-        for part in [front].iter().chain(&header).chain(&[&xml_out[..]]).chain(&end) {
-            to[at..at + part.len()].copy_from_slice(part);
-            at += part.len();
-        }
-        let (key, iv) = (keys.outer(), encoding.iv);
-        let sealed = match encoding.cipher {
-            OuterCipher::Aes256 => cbc::Encryptor::<aes::Aes256>::new_from_slices(key, iv)
-                .unwrap()
-                .encrypt_padded::<Pkcs7>(to, len)
-                .unwrap(),
-            OuterCipher::Twofish => cbc::Encryptor::<twofish::Twofish>::new_from_slices(key, iv)
-                .unwrap()
-                .encrypt_padded::<Pkcs7>(to, len)
-                .unwrap(),
-            OuterCipher::ChaCha20 => {
-                let mut cipher = chacha20::ChaCha20::new_from_slices(key, iv).unwrap();
-                cipher.apply_keystream(&mut to[..len]);
-                &to[..len]
-            }
-        };
-        out_len = sealed.len();
-        out[..out_len].copy_from_slice(sealed);
-        Ok(())
-    };
-    LockedStack::new().unwrap().run(make).unwrap();
-    out.truncate(out_len);
-    out
-}
-
-/// A MAC under the key of one block, made in locked memory.
-fn mac(keys: &FileKeys, block: u64, parts: &[&[u8]]) -> [u8; 32] {
-    let mut out = [0; 32];
-    let make = || {
-        let mut mac = keys.mac(block)?;
-        parts.iter().for_each(|part| mac.update(part));
-        out.copy_from_slice(&mac.finalize().into_bytes());
-        Ok(())
-    };
-    LockedStack::new().unwrap().run(make).unwrap();
-    out
-}
-
-/// One block with `contents`, and the empty one.
-fn signed(keys: &FileKeys, contents: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for (index, block) in [(0u64, contents), (1, &[])] {
-        let size = (block.len() as u32).to_le_bytes();
-        out.extend(mac(keys, index, &[&index.to_le_bytes(), &size, block]));
-        out.extend(size);
-        out.extend(block);
-    }
-    out
-}
-
 #[test]
 fn round_keys_are_those_of_the_standard() {
     // From FIPS 197, A.3: the key is 00 to 1f in C.3.
@@ -762,6 +655,7 @@ fn child_checks_a_file() {
     LockedStack::new().unwrap().run(fill).unwrap();
     s.scanner.add(transformed.expose(), "transformed key");
     let transformed = transformed.expose();
+    let sealed = SealedValue::seal(s.plain.expose()).unwrap();
     // Longer than a step, so that it is taken up again.
     let xml = b"<xml>text</xml>".repeat(if cfg!(debug_assertions) { 9 } else { 99_999 });
 
@@ -774,44 +668,56 @@ fn child_checks_a_file() {
     let kinds = &kinds[..if cfg!(debug_assertions) { 1 } else { 3 }];
     for &(cipher, gzip) in kinds {
         println!("-- {cipher:?}, compressed: {gzip}");
-        let keys = FileKeys::new(b"a seed", transformed).unwrap();
-        look_for_keys(&s.scanner, &keys);
-        let encoding = Encoding {
-            cipher,
-            iv: &[5; 16][..cipher.iv_len()],
-            gzip,
-        };
-        let contents = contents(&s, &keys, encoding, &xml);
-        let blocks = signed(&keys, &contents);
-        let header_mac = mac(&keys, u64::MAX, &[b"header"]);
-        drop(keys);
+        let mut writer = check("new file", &s, &["transformed key"], || {
+            PayloadWriter::new(transformed, cipher, Some(Cipher::ChaCha20)).unwrap()
+        });
+        look_for_keys(&s.scanner, &writer.keys);
+        let stream = writer.stream().unwrap();
+        s.scanner.add(stream.inner_key().expose(), "file's inner key");
         let found = s.scanner.scan();
-        assert_eq!(found.ordinary, [""; 0], "a file that was made");
+        assert_eq!(found.ordinary, [""; 0], "the keys of a new file");
+        for what in ["outer key", "MAC key", "file's inner key"] {
+            assert!(found.locked.contains(&what), "no {what} in {found:?}");
+        }
+
+        let mac = check("header_mac", &s, &["MAC key"], || {
+            writer.header_mac(b"header").unwrap()
+        });
+        let (seed, iv) = (writer.seed().to_vec(), writer.iv().to_vec());
+        let secret = NewAttachment::Sealed(&sealed);
+        let expected = ["outer key", "plaintext"];
+        let blocks = check("write", &s, &expected, || {
+            writer.write(gzip, &[secret], &xml).unwrap()
+        });
 
         let keys = check("file keys", &s, &["transformed key", "outer key"], || {
-            FileKeys::new(b"a seed", transformed).unwrap()
+            FileKeys::new(&seed, transformed).unwrap()
         });
         check("check_header", &s, &["MAC key"], || {
-            assert!(keys.check_header(b"header", &header_mac).unwrap())
+            assert!(keys.check_header(b"header", &mac).unwrap())
         });
         let data = check("read_blocks", &s, &["MAC key"], || {
             keys.read_blocks(&blocks, &|| true).unwrap()
         });
-        assert!(data == contents);
+        let encoding = Encoding {
+            cipher,
+            iv: &iv,
+            gzip,
+        };
         // The stack still has what is overwritten in the rest.
-        let payload = check("read_payload", &s, &["outer key", "inner key"], || {
+        let payload = check("read_payload", &s, &["outer key", "file's inner key"], || {
             keys.read_payload(encoding, &data, &|| true).unwrap()
         });
         assert!(*payload.xml == xml);
         match &payload.attachments[..] {
             [Attachment::Sealed(value)] => {
-                assert!(value.reveal().unwrap().expose() == s.plain.expose())
+                assert!(value.is_same(&sealed).unwrap())
             }
             _ => panic!("not one protected attachment"),
         }
         assert!(payload.key.is_some());
     }
-    drop((s.inner, s.plain));
+    drop((sealed, s.inner, s.plain));
     let found = s.scanner.scan();
     assert_eq!(found.ordinary, [""; 0], "at the end");
     assert_eq!(found.locked, ["transformed key"], "at the end");
@@ -866,50 +772,49 @@ fn child_checks_ordinary_memory() {
     });
     let mut writer = StreamWriter::new(Cipher::ChaCha20).unwrap();
     check_ordinary("append", &s, &held, &held, || writer.append(&value).unwrap());
-    let new = check_ordinary("seal", &s, &held, &held, || {
+    let sealed = check_ordinary("seal", &s, &held, &held, || {
         SealedValue::seal(s.plain.expose()).unwrap()
     });
     // This one ends with an error, after it has opened the value.
     let _ = check_ordinary("reveal_text", &s, &held, &held, || value.reveal_text());
-    drop((key, value, other, writer, new));
+    drop((key, value, other, writer));
     assert_eq!(s.scanner.scan().ordinary, [""; 0], "after the key is dropped");
 
     let transformed = [7; 32];
     let xml = b"<xml>text</xml>".repeat(9);
-    let keys = FileKeys::new(b"a seed", &transformed).unwrap();
-    look_for_keys(&s.scanner, &keys);
-    let encoding = Encoding {
-        cipher: OuterCipher::Aes256,
-        iv: &[5; 16],
-        gzip: true,
+    let mut writer = PayloadWriter::new(&transformed, OuterCipher::Aes256, Some(Cipher::ChaCha20)).unwrap();
+    look_for_keys(&s.scanner, &writer.keys);
+    s.scanner
+        .add(writer.stream().unwrap().inner_key().expose(), "file's inner key");
+    let (seed, iv) = (writer.seed().to_vec(), writer.iv().to_vec());
+    let secret = NewAttachment::Sealed(&sealed);
+    // Without instructions for AES, the round keys have another form.
+    let expected: &[_] = if cfg!(target_arch = "arm") {
+        &["outer key"]
+    } else {
+        &["outer key", "outer round keys"]
     };
-    let contents = contents(&s, &keys, encoding, &xml);
-    let blocks = signed(&keys, &contents);
-    drop(keys);
-    assert_eq!(s.scanner.scan().ordinary, [""; 0], "a file that was made");
+    let blocks = check_ordinary("write", &s, expected, &[], || {
+        writer.write(true, &[secret], &xml).unwrap()
+    });
     let mut held = vec!["MAC key", "outer key"];
     let keys = check_ordinary("file keys", &s, &["outer key"], &held, || {
-        FileKeys::new(b"a seed", &transformed).unwrap()
+        FileKeys::new(&seed, &transformed).unwrap()
     });
     let data = check_ordinary("read_blocks", &s, &["MAC key"], &held, || {
         keys.read_blocks(&blocks, &|| true).unwrap()
     });
-    // Without instructions for AES, the round keys have another form.
-    let expected: &[_] = if cfg!(target_arch = "arm") {
-        &["outer key", "inner key"]
-    } else {
-        &["outer key", "outer round keys", "inner key"]
+    let encoding = Encoding {
+        cipher: OuterCipher::Aes256,
+        iv: &iv,
+        gzip: true,
     };
     // The key of its values is the caller's now.
-    held.push("stream key");
-    let payload = check_ordinary("read_payload", &s, expected, &held, || {
+    let expected = ["outer key", "file's inner key"];
+    let payload = check_ordinary("read_payload", &s, &expected, &held, || {
         keys.read_payload(encoding, &data, &|| true).unwrap()
     });
     assert!(*payload.xml == xml);
-    match &payload.attachments[..] {
-        [Attachment::Sealed(value)] => assert!(value.reveal().unwrap().expose() == s.plain.expose()),
-        _ => panic!("not one protected attachment"),
-    }
     held.clear();
     drop((keys, payload));
     assert_eq!(s.scanner.scan().ordinary, held, "after all is dropped");

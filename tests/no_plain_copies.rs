@@ -214,11 +214,14 @@ fn no_copy_of_the_payload_is_left() {
                 }
 
                 let key = new_key();
-                let (file, transformed) = save(&db, &key);
+                let mut file = Vec::new();
+                let freed_by_save = freed_by(|| db.save(&mut file, key.clone()).unwrap());
+                let transformed = transformed_key(&file, &key);
                 let payload = decompress(Sealed::open(&file, &transformed).1, &compression);
 
-                for (open, freed) in freed_by_opens(&file, &key, &transformed) {
-                    let what = format!("{}, {}", open, what);
+                let [open, cancellable] = freed_by_opens(&file, &key, &transformed);
+                for (work, freed) in [("save", freed_by_save), open, cancellable] {
+                    let what = format!("{}, {}", work, what);
                     assert!(!contains(&freed, inner_stream_key(&payload)), "key, {}", what);
                     assert!(!contains_gzipped(&freed, &payload[..64]), "compressed, {}", what);
                     assert_no_canary(&freed, &what);
@@ -471,7 +474,7 @@ fn no_copy_of_a_derived_key_is_left() {
         let text = hex::encode(common::new_bytes(12));
         let key = DatabaseKey::new().with_password(&text);
 
-        let (file, transformed) = save(&db, &key);
+        let ((file, transformed), saved) = left_by(|| save(&db, &key));
         let (_, opened) = left_by(|| drop(Database::open(&mut &file[..], key.clone()).unwrap()));
         // Fails once every key is derived, and before the XML parse uses the same stack.
         let mut damaged = file.clone();
@@ -489,7 +492,7 @@ fn no_copy_of_a_derived_key_is_left() {
             ("header HMAC key", sealed.block_key(u64::MAX)),
             ("block HMAC key", sealed.block_key(0)),
         ];
-        for (work, places) in [("open", &opened), ("failed open", &refused)] {
+        for (work, places) in [("save", &saved), ("open", &opened), ("failed open", &refused)] {
             for (place, memory) in places {
                 for (name, key) in &keys {
                     // Half of a key is enough to notice. HMAC pads its key with these two bytes.
