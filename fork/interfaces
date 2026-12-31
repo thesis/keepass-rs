@@ -20,7 +20,7 @@
 ## Transformed key and KDF seed reuse
 
 fork-only  tests/transformed_key.rs       open and save with a captured key
-32         Cargo.toml                     the feature `sealed`; the workspace that has `sealed` in it; jiff for chrono; test dependencies
+35         Cargo.toml                     the feature `sealed`; the workspace that has `sealed` and `upstream` in it; jiff for chrono; test dependencies
 5          src/config.rs                  `get_cipher` for the inner stream is only for upstream's reader; the size of a KDF seed is shared
 22         src/db/open.rs                 names the readers through src/variant.rs; two errors of the feature `sealed`
 26         src/db/save.rs                 jiff DateTime; errors of the feature `sealed`
@@ -143,3 +143,5 @@ fork-only  src/variant.rs                 the names that differ between the two 
 fork-only  tests/common/taken_apart.rs    takes a KDBX4 file apart, for tests of memory
 fork-only  tests/common/upstream_names.rs upstream's names, so that upstream's tests run with the feature
 fork-only  tests/fixtures_read.rs         KDF parameters and custom data of the fixtures
+fork-only  tests/same_as_upstream.rs      compares the values of the two builds
+fork-only  upstream/Cargo.toml            this crate without the feature, for tests to compare with

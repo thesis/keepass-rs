@@ -23,9 +23,9 @@ include = [
   "LICENSE",
 ]
 
-# A command run here without `-p` or `--workspace` leaves `sealed` out.
+# A command run here without `-p` or `--workspace` leaves `sealed` and `upstream` out.
 [workspace]
-members = ["sealed"]
+members = ["sealed", "upstream"]
 
 [features]
 utilities = ["anyhow", "clap", "rpassword", "serialization", "totp"]
@@ -98,6 +98,8 @@ base32 = { version = "0.5", optional = true }
 rand = "0.10"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# What tests/same_as_upstream.rs compares the feature `sealed` with. Downstream fork addition.
+keepass-upstream = { path = "upstream", features = ["save_kdbx4", "_merge"] }
 # rustfmt is only needed for native targets; compiling it (and its syntex_*) for
 # wasm32 causes build failures, so we keep it as a dev-dependency but exclude it
 # on wasm.

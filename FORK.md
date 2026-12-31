@@ -137,7 +137,9 @@ Without the feature, this crate is upstream's, with upstream's names and
 types, and the few fixes that the sections below list. It wipes what upstream
 wipes, and no more. The code that the feature replaces stays in upstream's
 files, behind `#[cfg(not(feature = "sealed"))]`. So most merges of upstream
-have no conflict there, and both builds can be tested against each other.
+have no conflict there, and `tests/same_as_upstream.rs` can compare the two.
+For that, the package in `upstream/` builds this crate a second time, without
+the feature.
 
 The fork's code is in these files:
 
@@ -148,6 +150,7 @@ src/format/kdbx4/payload.rs      what the reader decrypts, in ordinary memory
 src/format/xml_db/deferred.rs    reads and writes the XML
 src/variant.rs                   names that differ between the builds
 sealed/                          the crate `sealed-values`, with all the unsafe code
+upstream/                        this crate without the feature, for tests alone
 ```
 
 The feature only adds protection. Cargo builds a package once, with every
@@ -388,6 +391,13 @@ memory.
 The crate has all the fork's unsafe code outside tests. Its `Sealed values`
 workflow runs the tests on each system it supports, looks for secrets in the
 process's own memory, and on Linux looks at memory after every instruction.
+
+## The same as upstream
+
+`tests/same_as_upstream.rs` runs the build with the feature and the one
+without it side by side, in one test program. Every KDBX4 file in
+`tests/resources` has the same values in both, and the same changes and merges
+give the same values.
 
 ## Timestamps: jiff, not chrono
 
