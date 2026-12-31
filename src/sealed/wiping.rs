@@ -1,8 +1,7 @@
 //! Leaves no copy of a secret in freed memory or on the stack.
 //!
 //! Downstream fork addition; see `FORK.md`. This is for keys and payloads that are in ordinary memory:
-//! what a password derives, and what is in a KDB or KDBX3 file. When a KDBX4 file is opened,
-//! `sealed-values` has those.
+//! what a password derives, and what is in a KDB or KDBX3 file. `sealed-values` has those of KDBX4.
 
 use std::{
     hint::black_box,

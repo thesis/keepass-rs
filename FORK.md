@@ -162,9 +162,9 @@ merge keeps both:
 ```
 
 The feature `sealed` turns on what the fork adds: protected values that stay
-encrypted in memory, a KDBX4 file that is decrypted in locked memory, a key to
-keep between opens and saves, and an open that can be stopped. A new file is
-still encrypted in ordinary memory.
+encrypted in memory, a KDBX4 file that is decrypted and encrypted in locked
+memory, a key to keep between opens and saves, and an open that can be
+stopped.
 
 Without the feature, this crate is upstream's, with upstream's names and
 types, and the few fixes that the sections below list. It wipes what upstream
@@ -378,8 +378,7 @@ the hash of the password. Up to the transformed key they are in ordinary
 memory. The parts of a key file, and the secret of a challenge, go through
 buffers that are zeroed, in both builds: `src/variant.rs` has the functions
 that read and decode them. With the feature, the transformed key of a KDBX4
-file goes to locked memory. When a file is opened, every key after it is there
-from the start.
+file goes to locked memory, and every key after it is there from the start.
 
 The hash and HMAC crates copy a key into their stack frames.
 `wipe_stack_after` in `src/sealed/wiping.rs` runs the KDF, and the whole open
@@ -390,15 +389,10 @@ build with neither optimization nor debug assertions gets the release depth,
 which is too little for Argon2 there.
 
 `tests/no_plain_copies.rs` searches freed memory and the used stack for every
-one of these keys, after an open of a KDBX4 file and one that fails.
+one of these keys, after a KDBX4 save, an open and an open that fails.
 
-What still leaves a copy in freed memory or on the stack:
-
-- Argon2's working memory, which `rust-argon2` does not zero. The last blocks
-  give the transformed key.
-- The save of a KDBX4 file. It makes the keys that follow the transformed key
-  in ordinary memory, and its buffers have the inner stream key and the
-  protected attachments.
+What still leaves a copy in freed memory: Argon2's working memory, which
+`rust-argon2` does not zero. The last blocks give the transformed key.
 
 ## Sealed values
 
@@ -434,13 +428,20 @@ alone: it leaks what it opens.
 
 `src/sealed/mod.rs` (new) is what the parsers and the writer use of the crate.
 
-The crate also reads all of a KDBX4 file but its header and its XML. The keys
-of the file, and all of its payload but the XML and the attachments that are
-not protected, stay in locked memory. An open fails with `SecureMemory` when
-it cannot lock enough, unless the program allows ordinary memory. For a
-compressed file it takes about 96 kB. A damaged inner header is
-`Kdbx4InnerHeaderError::Invalid`, since the crate does not say what is wrong
-with it.
+The crate also reads and writes all of a KDBX4 file but its header and its
+XML. The keys of the file, and all of its payload but the XML and the
+attachments that are not protected, stay in locked memory. An open or a save
+fails with `SecureMemory` when it cannot lock enough, unless the program
+allows ordinary memory. An open of a compressed file takes the most, about 96
+kB. A damaged inner header is `Kdbx4InnerHeaderError::Invalid`, since the
+crate does not say what is wrong with it.
+
+A save does not compress protected attachments, since the compressor needs
+more memory than some processes may lock. A file with such attachments can be
+larger than upstream's. A save writes nothing before all of the file is ready.
+A database set to `InnerCipherConfig::Plain` has its protected values in the
+clear in the XML of a new file, which is then in ordinary memory. The XML is
+wiped after use, but not each copy that the XML writer makes.
 
 A `TransformedKey` is in locked memory or is an error too, with the same
 exception.
