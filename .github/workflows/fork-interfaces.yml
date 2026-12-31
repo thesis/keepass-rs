@@ -2,6 +2,7 @@
 name: Fork Interfaces
 
 # Holds the fork to the differences from upstream that fork/interfaces
+# lists, and to the versions of upstream's files that fork/counterparts
 # lists. See FORK.md.
 
 on:
@@ -32,3 +33,16 @@ jobs:
         run: sh fork/check-interfaces-test.sh
       - name: check the interfaces
         run: sh fork/check-interfaces.sh --fetch
+
+  counterparts:
+    name: Check Upstream Code with a Counterpart
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: test the check
+        run: sh fork/check-counterparts-test.sh
+      # Fails only for a pull request that changes the upstream base.
+      - name: check that each change of upstream has been read
+        run: sh fork/check-counterparts.sh --fetch

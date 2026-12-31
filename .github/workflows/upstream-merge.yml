@@ -4,7 +4,8 @@ name: Upstream Merge
 # Every week, merges upstream's master into this branch on the runner
 # and tests the result. The run fails when upstream has commits the fork
 # has not merged and the merge conflicts, the result falls outside the
-# interfaces, or the tests fail. Nothing is pushed: FORK.md says how to take the merge.
+# interfaces, upstream changed code that has a counterpart here, or the tests
+# fail. Nothing is pushed: FORK.md says how to take the merge.
 
 on:
   schedule:
@@ -67,18 +68,40 @@ jobs:
           sed -i "s/^[0-9a-f]\{40\}$/$UPSTREAM_HEAD/" fork/upstream-base
           echo "Upstream $UPSTREAM_HEAD merges without conflict." >> "$GITHUB_STEP_SUMMARY"
 
-      # The interfaces, measured against the new base. A failure here fails
-      # the run but does not stop the tests: the merge may still work, with
-      # budgets to adjust.
+      # Each step from here on runs even if one before it failed, so that one
+      # run shows all there is to do for this merge. The run fails if any did.
       - name: check the interfaces against the new base
         if: steps.merge.outcome == 'success'
         run: sh fork/check-interfaces.sh
 
+      - name: check that each change of upstream has been read
+        if: ${{ !cancelled() && steps.merge.outcome == 'success' }}
+        run: sh fork/check-counterparts.sh
+
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        if: always() && steps.merge.outcome == 'success'
+        id: rust
+        if: ${{ !cancelled() && steps.merge.outcome == 'success' }}
         with:
           toolchain: stable
 
-      - name: run cargo test on the merge
-        if: always() && steps.merge.outcome == 'success'
-        run: cargo test --all-features
+      # Without the tests' dependencies. One of those is this crate once more,
+      # in upstream/, which does not build after upstream adds a dependency.
+      - name: build with every feature
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: cargo build --all-features
+
+      - name: build without the feature sealed
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: cargo build --features "$(sh fork/features.sh)"
+
+      - name: run the tests with every feature
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: cargo test --all-features --no-fail-fast
+
+      - name: run the tests without the feature sealed
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: cargo test --features "$(sh fork/features.sh)" --no-fail-fast
+
+      - name: compare the feature sealed with upstream's code
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: cargo test --all-features --test same_as_upstream -- --nocapture

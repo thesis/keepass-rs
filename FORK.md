@@ -65,13 +65,41 @@ and on every push to `kin`.
 - **An interface that goes away**, because upstream took the change or the
   fork dropped it, has its line removed.
 
+## Upstream code with a counterpart here
+
+With the feature `sealed`, some of upstream's code does not run: the fork has
+its own reader, writer and values instead. A fix in upstream's reader does not
+reach the fork's by a merge, and the merge has no conflict that would show it.
+So a person has to look.
+
+`fork/counterparts` lists each such file of upstream, the code here that does
+the same work, and the version of upstream's file that somebody last read: the
+hash of the file in the commit that `fork/upstream-base` names. It is not the
+hash of the file in this branch, so the fork's own changes to it do not count.
+`fork/check-counterparts.sh` fails when upstream's file has another hash now.
+That can only happen when `fork/upstream-base` changes, which is part of taking
+an upstream merge. The weekly run checks it too.
+
+When it fails:
+
+1. Read what upstream changed. The check prints a `git diff` command for each
+   file.
+2. If the change also belongs in the code listed next to it, make it there, in
+   the same pull request, with a test. If not, say why in the commit message.
+   An example is a change to a function that both builds use.
+3. Put the new hash, which the check prints, in `fork/counterparts`.
+
+Add a line when the fork takes over the work of another upstream file.
+
 ## Tracking upstream
 
 The `Upstream Merge` workflow runs every week. It merges `upstream/master`
-into `kin` on the runner, runs the interface check against the new base and
-runs the tests. The run fails when the merge conflicts, when the result
-falls outside the interfaces, or when a test fails. It pushes nothing. To
-take a new upstream:
+into `kin` on the runner. Then it runs the interface check and the counterpart
+check against the new base, the tests with and without the feature `sealed`,
+and the comparison with upstream's code.
+The run fails when the merge conflicts or when one of these fails. After a merge
+without conflicts, all of them run, whatever the others say. It pushes nothing.
+To take a new upstream:
 
 1. Fetch upstream and merge it into a branch from `kin`:
 
@@ -96,8 +124,13 @@ take a new upstream:
    no longer differs. Where a file now exceeds its budget because of how the
    conflict resolved, raise the budget and give the reason in the commit
    message. A file that newly differs needs a line, as for any change.
-5. Run the tests, `cargo test --all-features`, then open a pull request
-   to `kin`.
+5. Run `sh fork/check-counterparts.sh`, and do what "Upstream code with a
+   counterpart here" says for each file it names.
+6. Read the rest of what upstream changed for secrets that it leaves in memory
+   that is freed. See "What no test finds", below.
+7. Run the tests, with `cargo test --all-features` and with
+   `cargo test --features "$(sh fork/features.sh)"`, which leaves `sealed` out.
+   Then open a pull request to `kin`.
 
 ### Merged so far
 

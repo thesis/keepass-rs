@@ -123,6 +123,9 @@ fork-only  fork/upstream-base             the upstream commit last merged
 fork-only  fork/interfaces                this list
 fork-only  fork/check-interfaces.sh       the check that enforces this list
 fork-only  fork/check-interfaces-test.sh  tests for the check
+fork-only  fork/counterparts              upstream's files that have a counterpart here, and the version last read
+fork-only  fork/check-counterparts.sh     the check that enforces that list
+fork-only  fork/check-counterparts-test.sh tests for the check
 fork-only  fork/features.sh               prints every feature but `sealed`
 fork-only  .github/workflows/fork-interfaces.yml runs the check and its tests
 fork-only  .github/workflows/upstream-merge.yml tries a merge of upstream every week, and tests it
