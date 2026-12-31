@@ -5,7 +5,7 @@
 //! before. Stopping the open at every point it consults `proceed` runs in
 //! `src/cancel.rs` with a small step; the run at the real step is ignored
 //! here, for release builds.
-#![cfg(feature = "save_kdbx4")]
+#![cfg(all(feature = "sealed", feature = "save_kdbx4"))]
 
 use std::cell::Cell;
 

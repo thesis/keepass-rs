@@ -1,5 +1,5 @@
 //! Checks that opening a database leaves no copy of its secrets in freed memory.
-#![cfg(feature = "save_kdbx4")]
+#![cfg(all(feature = "sealed", feature = "save_kdbx4"))]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::{

@@ -12,6 +12,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use thiserror::Error;
 
+#[cfg_attr(feature = "sealed", allow(dead_code))] // `sealed` has the ciphers of KDBX4
 pub(crate) mod ciphers;
 pub(crate) mod kdf;
 

@@ -1,9 +1,10 @@
 use crate::{
     config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
-    crypt::{calculate_sha256, ciphers::Cipher},
+    crypt::calculate_sha256,
     db::{Database, DatabaseFormatError, DatabaseOpenError},
     format::{get_slice, DatabaseVersion},
     key::{DatabaseKey, DatabaseKeyError},
+    variant::InnerCipher as Cipher,
 };
 
 use byteorder::{ByteOrder, LittleEndian};
@@ -191,6 +192,7 @@ pub enum Kdbx3OuterHeaderError {
 }
 
 /// Read the KDF parameters from the outer header, without a key.
+#[cfg(feature = "sealed")]
 pub(crate) fn get_kdf_config(data: &[u8]) -> Result<KdfConfig, DatabaseOpenError> {
     let header = parse_outer_header(data)
         .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(Kdbx3OpenError::OuterHeader(e))))?;

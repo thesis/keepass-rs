@@ -1,6 +1,11 @@
+#![cfg_attr(feature = "sealed", allow(dead_code, unused_imports))]
 #[cfg(feature = "save_kdbx4")]
 mod dump;
 mod parse;
+#[cfg(feature = "sealed")]
+mod payload;
+#[cfg(feature = "sealed")]
+pub(crate) mod sealed;
 
 use crate::{
     config::{CompressionConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
@@ -8,13 +13,8 @@ use crate::{
 };
 
 #[cfg(feature = "save_kdbx4")]
-pub(crate) use crate::format::kdbx4::dump::{
-    dump_kdbx4, dump_kdbx4_capturing, dump_kdbx4_with_transformed_key,
-};
-pub(crate) use crate::format::kdbx4::parse::{
-    decrypt_kdbx4, get_kdf_config, parse_kdbx4, parse_kdbx4_capturing, parse_kdbx4_with_transformed_key,
-    parse_kdbx4_with_transformed_key_cancellable,
-};
+pub(crate) use crate::format::kdbx4::dump::dump_kdbx4;
+pub(crate) use crate::format::kdbx4::parse::{decrypt_kdbx4, parse_kdbx4};
 
 pub use crate::format::kdbx4::parse::{Kdbx4InnerHeaderError, Kdbx4OpenError, Kdbx4OuterHeaderError};
 
@@ -60,7 +60,7 @@ struct KDBX4OuterHeader {
 
 struct KDBX4InnerHeader {
     inner_random_stream: InnerCipherConfig,
-    inner_random_stream_key: zeroize::Zeroizing<Vec<u8>>,
+    inner_random_stream_key: Vec<u8>,
 }
 
 #[cfg(feature = "save_kdbx4")]

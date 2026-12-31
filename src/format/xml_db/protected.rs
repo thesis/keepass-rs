@@ -9,19 +9,19 @@ use quick_xml::{
 use zeroize::Zeroizing;
 
 use crate::{
-    cancel::{Cancel, CHUNK},
     crypt::ciphers::Cipher,
-    format::xml_db::{deferred::ProtectedValues, entry::UnprotectError, ParseXmlError},
+    format::xml_db::{entry::UnprotectError, ParseXmlError},
 };
 
 /// The attribute [`unprotect_xml`] puts on a `<String>`'s `<Value>` whose text it has replaced by
 /// that text in base64.
 pub(crate) const WHITESPACE_BASE64: &str = "WhitespaceBase64";
 
-/// Decrypt the content of every element marked `Protected="True"`. Returns a copy of the document
-/// with a token in place of each value, and the values the tokens stand for. In the copy, the text
-/// of every other `<String>`'s `<Value>` that is only whitespace is in base64, marked with
-/// [`WHITESPACE_BASE64`].
+#[cfg(not(feature = "sealed"))] // deferred.rs has this pass for sealed values
+/// Decrypt the content of every element marked `Protected="True"`, leaving the base64-encoded
+/// plaintext in its place, and replace the text of every other `<String>`'s `<Value>` that is
+/// only whitespace by that text in base64, marked with [`WHITESPACE_BASE64`]. Everything else is
+/// copied as it is.
 ///
 /// All protected values are encrypted with one key stream, in the order they have in the document.
 /// Deserializing loses that order: an entry's fields are collected into one list, whether they come
@@ -30,29 +30,22 @@ pub(crate) const WHITESPACE_BASE64: &str = "WhitespaceBase64";
 /// quick-xml's deserializer skips text that is only whitespace before it looks for an element's
 /// content, so `<Value Protected="False"> </Value>` and `<Value> </Value>` read as empty. It does
 /// so whatever `xml:space` says. The same text in base64 is not blank.
-///
-/// `cancel` is consulted each time the pass has moved [`CHUNK`] further into the document.
 pub(crate) fn unprotect_xml(
     xml: &[u8],
     inner_decryptor: &mut dyn Cipher,
-    cancel: &Cancel<'_>,
-) -> Result<(Zeroizing<Vec<u8>>, ProtectedValues), ParseXmlError> {
+) -> Result<Zeroizing<Vec<u8>>, ParseXmlError> {
     // The reader skips a byte order mark without counting it in its positions.
     let xml = xml.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(xml);
 
-    let mut values = ProtectedValues::new().map_err(UnprotectError::from)?;
+    let mut unprotected = Zeroizing::new(Vec::with_capacity(xml.len()));
+    let mut copied = 0;
 
     let mut reader = Reader::from_reader(xml);
     let mut version = XmlVersion::Implicit1_0;
     let mut in_string = false;
     // An event the scan of a `<Value>`'s text read past, for this loop to handle.
     let mut pending = None;
-    let mut next_check = 0u64;
     loop {
-        if reader.buffer_position() >= next_check {
-            cancel.checkpoint().map_err(|_| ParseXmlError::Cancelled)?;
-            next_check = reader.buffer_position().saturating_add(CHUNK as u64);
-        }
         let event = match pending.take() {
             Some(event) => event,
             None => reader.read_event().map_err(quick_xml::DeError::from)?,
@@ -65,14 +58,17 @@ pub(crate) fn unprotect_xml(
                 let (start, end) = (content.start as usize, content.end as usize);
 
                 #[allow(clippy::indexing_slicing)] // the reader's positions are within the document
-                let value = &xml[start..end];
+                let (before, value) = (&xml[copied..start], &xml[start..end]);
 
                 let value = base64_engine::STANDARD
                     .decode(value.trim_ascii())
                     .map_err(UnprotectError::from)?;
                 let value = Zeroizing::new(inner_decryptor.decrypt(&value).map_err(UnprotectError::from)?);
+                let value = Zeroizing::new(base64_engine::STANDARD.encode(&*value));
 
-                values.defer(&element, start..end, value);
+                extend_zeroized(&mut unprotected, before);
+                extend_zeroized(&mut unprotected, value.as_bytes());
+                copied = end;
             }
             Event::Start(element) if in_string && element.name().as_ref() == "Value" => {
                 if element
@@ -90,26 +86,21 @@ pub(crate) fn unprotect_xml(
                 match read_value_text(&mut reader, version)? {
                     ValueText::Blank { text, end } => {
                         // The start tag ends in `>`: put the attribute before it.
-                        let replacement = format!(
-                            " {WHITESPACE_BASE64}=\"True\">{}",
-                            base64_engine::STANDARD.encode(text)
+                        let before_close = tag_end.saturating_sub(1);
+                        #[allow(clippy::indexing_slicing)] // the reader's positions are within the document
+                        extend_zeroized(&mut unprotected, &xml[copied..before_close]);
+                        extend_zeroized(
+                            &mut unprotected,
+                            format!(" {WHITESPACE_BASE64}=\"True\">").as_bytes(),
                         );
-                        values.replace(tag_end.saturating_sub(1)..end, replacement);
+                        extend_zeroized(&mut unprotected, base64_engine::STANDARD.encode(text).as_bytes());
+                        copied = end;
                     }
-                    ValueText::Other { next } => {
-                        values.enter(&element);
-                        pending = next;
-                    }
+                    ValueText::Other { next } => pending = next,
                 }
             }
-            Event::Start(element) => {
-                in_string |= element.name().as_ref() == "String";
-                values.enter(&element);
-            }
-            Event::End(element) => {
-                in_string &= element.name().as_ref() != "String";
-                values.leave();
-            }
+            Event::Start(element) if element.name().as_ref() == "String" => in_string = true,
+            Event::End(element) if element.name().as_ref() == "String" => in_string = false,
             Event::Decl(decl) => {
                 version = decl.xml_version().map_err(quick_xml::DeError::from)?;
             }
@@ -118,15 +109,14 @@ pub(crate) fn unprotect_xml(
         }
     }
 
-    let document = values
-        .document(xml, cancel)
-        .map_err(|_| ParseXmlError::Cancelled)?;
+    #[allow(clippy::indexing_slicing)] // the reader's positions are within the document
+    extend_zeroized(&mut unprotected, &xml[copied..]);
 
-    Ok((document, values))
+    Ok(unprotected)
 }
 
 /// What [`read_value_text`] found in an element.
-enum ValueText<'a> {
+pub(super) enum ValueText<'a> {
     /// Text that is not empty and is only whitespace, and the position of the end tag after it.
     Blank { text: String, end: usize },
 
@@ -137,7 +127,7 @@ enum ValueText<'a> {
 /// Reads the text of an element up to its end tag, as quick-xml's deserializer puts it together:
 /// character references resolved, CDATA included and comments skipped. The scan stops at the first
 /// character that is not whitespace.
-fn read_value_text<'a>(
+pub(super) fn read_value_text<'a>(
     reader: &mut Reader<&'a [u8]>,
     version: XmlVersion,
 ) -> Result<ValueText<'a>, ParseXmlError> {
@@ -167,8 +157,24 @@ fn read_value_text<'a>(
     }
 }
 
+/// Appends `bytes` to `buffer`. A full buffer moves to a larger one and the old one is zeroed, so
+/// no copy of a decrypted value stays behind in freed memory.
+#[cfg_attr(feature = "sealed", allow(dead_code))]
+fn extend_zeroized(buffer: &mut Zeroizing<Vec<u8>>, bytes: &[u8]) {
+    let needed = buffer.len().saturating_add(bytes.len());
+    if needed > buffer.capacity() {
+        let mut larger = Zeroizing::new(Vec::with_capacity(
+            needed.max(buffer.capacity().saturating_mul(2)),
+        ));
+        larger.extend_from_slice(buffer);
+        // The old buffer moves into `larger`, which zeroes it when it drops.
+        std::mem::swap(buffer, &mut larger);
+    }
+    buffer.extend_from_slice(bytes);
+}
+
 /// Whether an element has the attribute `Protected="True"`, read as `cs_bool` does.
-fn is_protected(element: &BytesStart<'_>) -> Result<bool, ParseXmlError> {
+pub(super) fn is_protected(element: &BytesStart<'_>) -> Result<bool, ParseXmlError> {
     let attribute = element
         .try_get_attribute("Protected")
         .map_err(|e| quick_xml::DeError::from(quick_xml::Error::from(e)))?;

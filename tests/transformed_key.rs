@@ -5,7 +5,7 @@
 //! bundle, that the key is bound to the KDF salt, and that the reused-seed
 //! fast save produces files openable both by credentials and by the cached
 //! key while still rotating the per-save ciphertext material.
-#![cfg(feature = "save_kdbx4")]
+#![cfg(all(feature = "sealed", feature = "save_kdbx4"))]
 
 use keepass::{CapturedKdf, Database, DatabaseKey, TransformedKey};
 

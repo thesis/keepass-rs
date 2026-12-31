@@ -2,6 +2,7 @@ pub(crate) mod kdb;
 pub(crate) mod kdbx3;
 pub(crate) mod kdbx4;
 
+#[cfg_attr(feature = "sealed", allow(dead_code))] // `sealed` reads and writes the blocks
 pub(crate) mod hmac_block_stream;
 pub(crate) mod variant_dictionary;
 pub(crate) mod xml_db;

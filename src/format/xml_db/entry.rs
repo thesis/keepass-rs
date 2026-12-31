@@ -6,20 +6,20 @@ use thiserror::Error;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "save_kdbx4")]
-use crate::crypt::ciphers::Cipher;
-#[cfg(feature = "save_kdbx4")]
 use crate::format::xml_db::tags::join_tags;
+#[cfg(feature = "save_kdbx4")]
+use crate::variant::InnerEncryptor as Cipher;
 use crate::{
     crypt::CryptographyError,
     db::{AttachmentId, Color, EntryId, EntryMut, GroupId},
     format::xml_db::{
         custom_serde::{cs_bool, cs_opt_bool, cs_opt_fromstr, cs_opt_string, cs_opt_text},
-        deferred::{into_string_lossy, ProtectedValues},
         meta::CustomData,
         tags::split_tags,
         times::Times,
         UUID,
     },
+    variant::ProtectedValues,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -82,6 +82,7 @@ pub struct Entry {
 }
 
 impl Entry {
+    #[cfg_attr(not(feature = "sealed"), allow(clippy::only_used_in_recursion))]
     pub(crate) fn xml_to_db_handle(
         self,
         mut target: crate::db::EntryMut<'_>,
@@ -107,13 +108,14 @@ impl Entry {
 
         for field in self.string_fields {
             let fval = field.value.value.unwrap_or_default();
+            #[cfg(feature = "sealed")]
+            let value = protected.field(fval, field.value.protected, field.value.whitespace_base64)?;
+            #[cfg(not(feature = "sealed"))]
             let value = if field.value.protected {
-                let fval = match protected.take(&fval) {
-                    Some(value) => value,
-                    None => base64_engine::STANDARD.decode(fval)?.into(),
-                };
+                let fval = base64_engine::STANDARD.decode(fval)?;
+                let fval = String::from_utf8_lossy(&fval).to_string();
 
-                crate::db::Value::protected(into_string_lossy(fval))
+                crate::db::Value::protected(fval)
             } else if field.value.whitespace_base64 {
                 let fval = base64_engine::STANDARD.decode(fval)?;
                 crate::db::Value::unprotected(String::from_utf8_lossy(&fval).to_string())

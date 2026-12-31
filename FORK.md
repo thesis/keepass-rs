@@ -120,6 +120,37 @@ merge keeps both:
   version, and `Database::upgrade` moves a KDBX 4.0 database to 4.1. The fork's
   capturing and reusing saves return the same error.
 
+## The feature `sealed`
+
+```
+                 +--> feature off: upstream's code
+   keepass ------+
+                 +--> feature on:  the fork's code, in files of its own
+```
+
+The feature `sealed` turns on what the fork adds: a key to keep between opens
+and saves, an open that can be stopped, and protected values that stay out of
+the XML document. The sections below describe each.
+
+Without the feature, this crate is upstream's, with upstream's names and types,
+and the few fixes that the sections below list. The code that the feature
+replaces stays in upstream's files, behind `#[cfg(not(feature = "sealed"))]`.
+So most merges of upstream have no conflict there, and
+both builds can be tested against each other.
+
+The fork's code is in these files:
+
+```
+src/sealed/                      keys to keep, cancelling
+src/format/kdbx4/sealed.rs       the KDBX4 reader and writer
+src/format/kdbx4/payload.rs      what the reader decrypts, in ordinary memory
+src/format/xml_db/deferred.rs    reads and writes the XML
+src/variant.rs                   names that differ between the builds
+```
+
+The default build does not have the feature. A program that needs it names
+`TransformedKey` or `open_with_transformed_key`, and does not build without it.
+
 ## Values read back as they were written
 
 Two misreads in the XML reader are fixed here; upstream still has both.
@@ -149,24 +180,25 @@ checks whitespace against keepassxc-cli in both directions.
   Every value now reads as `CustomDataValue::String`. A `Binary` value is
   still written as its base64 text and reads back as that text.
 
-## What changed
+## A key to keep
 
-- **`src/transformed_key.rs`** (new): `TransformedKey`, a 32-byte newtype. The
+All of this needs the feature `sealed`.
+
+- **`src/sealed/transformed_key.rs`** (new): `TransformedKey`, a 32-byte newtype. The
   bytes live in `shrouded` secure memory (mlock, guard pages, `MADV_DONTDUMP`,
   zeroize-on-drop). No `Clone`, no `Display`.
-- **`Database::open_capturing_key`** (`src/db/open.rs`): a normal open that, for
+- **`Database::open_capturing_key`** (`src/sealed/database.rs`): a normal open that, for
   KDBX4, also returns the `TransformedKey` it derived (`None` for KDBX3/KDB).
-- **`Database::open_with_transformed_key`** (`src/db/open.rs`): open a KDBX4
+- **`Database::open_with_transformed_key`** (`src/sealed/database.rs`): open a KDBX4
   database from a supplied `TransformedKey`, skipping the KDF. The key is
   combined with the file's master seed and verified by the header HMAC, so a
   stale/wrong key fails and never decrypts (fails closed).
-- **`Database::save_capturing_key`** (`src/db/save.rs`): like `save`, returning
+- **`Database::save_capturing_key`** (`src/sealed/database.rs`): like `save`, returning
   the transformed key derived under the freshly-rotated KDF seed.
-- **`src/format/kdbx4/{parse,dump}.rs`**: the decrypt path is refactored so the
-  transformed key is obtained either by running the KDF or from a supplied
-  value (`Kdbx4KeySource`); everything after — master-key combine, HMAC verify,
-  decrypt — is shared, so the supplied-key path is identical to a normal open
-  except for skipping the KDF.
+- **`src/format/kdbx4/sealed.rs`** (new): an open first takes the file apart
+  (`Kdbx4File`), then runs the KDF or takes the key that it was given, then
+  decrypts. So an open with a transformed key is the same as a normal one but
+  for the KDF.
 
 ## New dependency
 
@@ -194,13 +226,16 @@ in `tests/resources/passwords.txt`, read through `tests/common/mod.rs`
 and `src/test_credentials.rs`, and tests that make a database draw a
 random password.
 
-- **`Database::get_kdf_config`** (`src/db/open.rs`): read the KDF
+- **`Database::get_kdf_config`** (`src/sealed/database.rs`): read the KDF
   parameters from a header without a key and without running the KDF, so
-  a caller can refuse a file whose KDF would cost too much.
+  a caller can refuse a file whose KDF would cost too much. It needs the
+  feature `sealed`.
 
 ## Cancellable open with a transformed key
 
-- **`Database::open_with_transformed_key_cancellable`** (`src/db/open.rs`):
+This needs the feature `sealed` too.
+
+- **`Database::open_with_transformed_key_cancellable`** (`src/sealed/database.rs`):
   `open_with_transformed_key` with a `proceed: &dyn Fn() -> bool` check.
   The open consults it at least once per megabyte of each stage that
   scales with the file: reading the source, checking the HMAC block
@@ -212,21 +247,17 @@ random password.
   `DatabaseOpenError::Cancelled`. A caller uses it to drop an open whose
   reason went away mid-way, such as a password manager that locks while
   a save reads its file back.
-- **`src/cancel.rs`** (new): the `Cancel` check, the chunk size, the
+- **`src/sealed/cancel.rs`** (new): the `Cancel` check, the chunk size, the
   reader the XML parse reads through, and a chunked wipe.
-- **The KDBX4 decrypt path** (`src/format/kdbx4/parse.rs`) is restructured
-  into bounded steps with the libraries' own primitives: HMAC per piece
-  of a block, CBC `decrypt_blocks` and ChaCha20 `apply_keystream` in
-  place per megabyte with the PKCS #7 padding stripped from the last
-  block, and `GzDecoder` read a megabyte at a time into a buffer sized
-  from the gzip trailer. The format logic is unchanged, and every
-  existing open runs the same steps with a check that never cancels.
-- **Wiping**: on every exit, the cancellable open zeroes the decrypted
-  payload, the decompressed payload and the inner stream key. The other
-  KDBX4 opens share that code and zero the same buffers, though they
-  still pass the XML on as a copy that is not zeroed. In the cancellable
-  open the attachments move into the `Database` instead of being cloned,
-  and the XML is parsed where it sits.
+- **The KDBX4 open** (`src/format/kdbx4/payload.rs`, new) works in bounded
+  steps with the libraries' own primitives: HMAC per piece of a block, CBC
+  `decrypt_blocks` and ChaCha20 `apply_keystream` in place per megabyte with
+  the PKCS #7 padding stripped from the last block, and `GzDecoder` read a
+  megabyte at a time into a buffer sized from the gzip trailer. All opens of a
+  KDBX4 file run the same code, most with a check that never cancels.
+- **Wiping**: every KDBX4 open zeroes the decrypted payload, the decompressed
+  payload and the inner stream key on every exit. Attachments move into the
+  `Database`, and the XML is parsed where it sits.
 
 Largest work between two consultations, measured in release on a
 database with a 64 MiB attachment (`longest_gap_between_consultations`):
@@ -236,21 +267,23 @@ with the entries, not with attachments). Tests: `tests/cancel_open.rs`.
 
 ## Protected values stay out of the XML document
 
-Protected values share one key stream in document order, and serde does
-not keep that order. So a pass over the XML decrypts them before serde
-reads it (`src/format/xml_db/protected.rs`). Upstream writes the results
-back into the document, which puts every password of the database into
-one plain buffer and then into the strings of quick-xml and serde.
+This needs the feature `sealed` too.
 
-Here the pass writes a token in place of each value, and keeps the values
-in a list that is zeroed on drop (`src/format/xml_db/deferred.rs`, new).
-serde reads only tokens. A token can be longer than its value, so the
-copy of the document is sized before it is made, and it is zeroed on
-drop: the notes and other ordinary text do not stay in freed memory
-through it. An entry's string and an attachment in
-`Meta/Binaries` then take their value from the list, and it moves into
-`Value::Protected` without a copy. Each document's tokens hold a random
-number, so text in a file cannot name a value.
+Protected values share one key stream in document order, and serde does
+not keep that order. So a pass over the XML finds them before serde reads
+it. Upstream's pass (`src/format/xml_db/protected.rs`) decrypts them there and
+writes the results back into the document, which puts every password of
+the database into one plain buffer and then into the strings of quick-xml
+and serde.
+
+Here the pass writes a token in place of each value, and keeps the decrypted
+values in a list whose buffers are zeroed on drop
+(`src/format/xml_db/deferred.rs`, new). serde reads only tokens. A token can be longer than its
+value, so the copy of the document is sized before it is made, and it is zeroed on drop: the
+notes and other ordinary text do not stay in freed memory through it. An
+entry's string and an attachment in `Meta/Binaries` then take their value
+from the list. Each document's tokens hold a random number, so text in a
+file cannot name a value.
 
 Any other element marked `Protected` has no protected type in the
 `Database`. Its value reads as before, as Base64 text in an ordinary
@@ -265,7 +298,8 @@ The inner stream key opens every protected value. It sits in a KDBX4
 file's decrypted payload, next to the XML that holds them. The parser
 copies it into a buffer that is zeroed on drop and zeroes it in the
 payload at once. The hashes and ciphers that take the key zero their
-state on drop, which needs the `zeroize` features `Cargo.toml` turns on.
+state on drop, which needs the `zeroize` features `sealed/Cargo.toml` turns on.
+`src/sealed/zeroed.rs` does not compile without them.
 
 What still leaves copies in freed memory:
 
@@ -273,6 +307,7 @@ What still leaves copies in freed memory:
   stream key, and an attachment that a KDBX4 file marks protected, since
   the payload has attachments in the clear.
 - The buffers that build a payload on save. They hold the same.
+- The keys that the password and the KDF give, and the parts of a key file.
 - The KDBX3 open. It shares the XML code, but its decrypted payload is in
   plain vectors. The file's header carries the inner stream key beside
   it, not encrypted, so that payload is as good as the values in it.
@@ -288,10 +323,10 @@ still encrypted, but keys and opened values are in ordinary memory, wiped
 after use. The crate's documentation has the list, and says what this
 protects against.
 
-The crate has all the fork's unsafe code outside tests. Its `Sealed values` workflow runs the
-tests on each system it supports, looks for secrets in the process's own
-memory, and on Linux looks at memory after every instruction.
-`keepass` does not use it yet.
+The crate has all the fork's unsafe code outside tests. Its `Sealed values`
+workflow runs the tests on each system it supports, looks for secrets in the
+process's own memory, and on Linux looks at memory after every instruction.
+`keepass` does not use it yet, apart from the `zeroize` features it turns on.
 
 ## Timestamps: jiff, not chrono
 

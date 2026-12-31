@@ -388,6 +388,7 @@ fn parse_entries(
 }
 
 /// Read the KDF parameters from the header, without a key.
+#[cfg(feature = "sealed")]
 pub(crate) fn get_kdf_config(data: &[u8]) -> Result<KdfConfig, DatabaseOpenError> {
     let header = KDBHeader::try_from(data)?;
     Ok(KdfConfig::Aes {

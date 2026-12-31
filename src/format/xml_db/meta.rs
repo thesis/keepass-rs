@@ -9,7 +9,6 @@ use crate::{
     db::Color,
     format::xml_db::{
         custom_serde::{cs_base64, cs_opt_bool, cs_opt_fromstr, cs_opt_string, cs_opt_text},
-        deferred::ProtectedValues,
         entry::UnprotectError,
         timestamp::Timestamp,
         UUID,
@@ -215,21 +214,27 @@ pub struct Binary {
 }
 
 impl Binary {
+    #[cfg(feature = "sealed")]
     pub(crate) fn xml_to_db(
         self,
-        protected_values: &mut ProtectedValues,
+        protected: &mut crate::variant::ProtectedValues,
     ) -> Result<crate::db::Value<Vec<u8>>, UnprotectError> {
-        let mut data = match protected_values.take(&self.value) {
-            Some(value) => value,
-            None => base64_engine::STANDARD.decode(self.value)?.into(),
-        };
+        let is_protected = self.protected.unwrap_or(false);
+        protected.attachment(self.value, is_protected, self.compressed.unwrap_or(false))
+    }
+
+    #[cfg(not(feature = "sealed"))]
+    pub(crate) fn xml_to_db(
+        self,
+        _: &mut crate::variant::ProtectedValues,
+    ) -> Result<crate::db::Value<Vec<u8>>, UnprotectError> {
+        let mut data = base64_engine::STANDARD.decode(self.value)?;
         let protected = self.protected.unwrap_or(false);
 
         // A self-closing element carries no gzip stream even when marked Compressed.
         if self.compressed.unwrap_or(false) && !data.is_empty() {
-            data = crate::compression::GZipCompression.decompress(&data)?.into();
+            data = crate::compression::GZipCompression.decompress(&data)?;
         }
-        let data = std::mem::take(&mut *data);
 
         let data = if protected {
             crate::db::Value::protected(data)
