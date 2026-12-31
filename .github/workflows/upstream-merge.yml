@@ -105,3 +105,30 @@ jobs:
       - name: compare the feature sealed with upstream's code
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
         run: cargo test --all-features --test same_as_upstream -- --nocapture
+
+      - name: compare on input that is always the same
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        working-directory: fuzz
+        run: cargo test --release
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        id: nightly
+        if: ${{ !cancelled() && steps.merge.outcome == 'success' }}
+        with:
+          toolchain: nightly
+
+      # The sanitizer does not know about a stack that a program makes.
+      - name: compare on input that a fuzzer makes
+        if: ${{ !cancelled() && steps.nightly.outcome == 'success' }}
+        run: |
+          cargo +nightly install cargo-fuzz --version 0.13.2 --locked
+          failed=
+          targets=$(cargo +nightly fuzz list)
+          for target in $targets; do
+            cargo +nightly fuzz run "$target" --features targets --sanitizer none -- \
+              -max_total_time=180 -max_len=6000 -print_final_stats=1 || failed="$failed $target"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::these fuzz targets failed:$failed"
+            exit 1
+          fi

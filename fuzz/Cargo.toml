@@ -1,0 +1,49 @@
+[package]
+name = "sealed-values-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+# A workspace of its own, so that what it needs stays out of the others.
+[workspace]
+
+[features]
+# The targets need the nightly toolchain that cargo-fuzz runs. Without them
+# `cargo test` runs the same checks on made-up input, with any toolchain.
+targets = ["dep:libfuzzer-sys"]
+
+[dependencies]
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc", "block-padding"] }
+chacha20 = "0.10"
+crc32fast = "1.5"
+flate2 = "1"
+hmac = "0.13"
+libfuzzer-sys = { version = "0.4", optional = true }
+sealed-values = { path = "../sealed" }
+sha2 = "0.11"
+shrouded = "0.2"
+twofish = "0.8"
+# For the key of a file that upstream's writer made. Nothing compares with this.
+keepass = { path = "..", features = ["save_kdbx4", "sealed"] }
+# Upstream's reader and writer, which are still in ../src. It follows each merge of upstream, and has none
+# of the code that the feature `sealed` adds.
+keepass-upstream = { path = "../upstream", features = ["save_kdbx4"] }
+
+[[bin]]
+name = "read_payload"
+path = "fuzz_targets/read_payload.rs"
+required-features = ["targets"]
+test = false
+doc = false
+
+[[bin]]
+name = "read_blocks"
+path = "fuzz_targets/read_blocks.rs"
+required-features = ["targets"]
+test = false
+doc = false

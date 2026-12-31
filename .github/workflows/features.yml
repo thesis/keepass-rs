@@ -3,7 +3,7 @@ name: Features
 
 # The CI on Pull Requests workflow, which is upstream's, runs the tests with
 # all features, `sealed` too. This one runs them without `sealed`, which is
-# upstream's code. FORK.md describes the two builds.
+# upstream's code, and compares the two. FORK.md describes the two builds.
 on:
   pull_request:
 
@@ -87,3 +87,35 @@ jobs:
         env:
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
         run: cargo +1.89.0 check --all-features
+
+  compare:
+    name: Compare sealed with upstream's code
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: install cargo-fuzz
+        run: cargo +stable install cargo-fuzz --version 0.13.2 --locked
+      - name: compare on input that is always the same
+        working-directory: fuzz
+        run: cargo +stable test --release
+      # The sanitizer does not know about a stack that a program makes.
+      - name: compare on input that a fuzzer makes
+        run: |
+          targets=$(cargo +nightly fuzz list)
+          for target in $targets; do
+            cargo +nightly fuzz run "$target" --features targets --sanitizer none -- \
+              -max_total_time=60 -max_len=6000 -print_final_stats=1
+          done
+      - name: run clippy and check the format
+        if: ${{ !cancelled() }}
+        working-directory: fuzz
+        run: |
+          cargo +stable clippy --all-targets
+          cargo +stable fmt --check

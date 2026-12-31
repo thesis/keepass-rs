@@ -56,6 +56,11 @@ fork-only  sealed/examples/trace.rs             looks at memory after every inst
 fork-only  sealed/examples/trace/linux.rs       the tracer itself
 fork-only  sealed/tests/timing.rs                how long one password takes
 fork-only  sealed/tests/build/locked_only.rs     a program that builds only with the full protection
+fork-only  fuzz/.gitignore                      what cargo-fuzz writes
+fork-only  fuzz/Cargo.toml                      the fuzz targets, with upstream's code to compare with
+fork-only  fuzz/src/lib.rs                      builds files from any input and compares what two readers make of them
+fork-only  fuzz/fuzz_targets/read_blocks.rs     a file with changed blocks
+fork-only  fuzz/fuzz_targets/read_payload.rs    a file with any contents
 fork-only  .github/workflows/sealed-values.yml  tests the crate on each system it supports
 7          examples/merge_databases.rs    with `sealed`, upstream's names for tests
 7          examples/open_database.rs      with `sealed`, upstream's names for tests
@@ -135,7 +140,7 @@ fork-only  .github/workflows/upstream-merge.yml tries a merge of upstream every 
 
 ## The feature `sealed`
 
-fork-only  .github/workflows/features.yml tests the build without the feature, and more builds with it
+fork-only  .github/workflows/features.yml tests the build without the feature, more builds with it, and compares the two
 fork-only  src/format/kdbx4/payload.rs    decrypts and takes apart a payload in cancellable megabyte steps
 fork-only  src/format/kdbx4/sealed.rs     the KDBX4 reader and writer
 fork-only  src/sealed/accessors.rs        the getters of entries and groups, with names of their own
