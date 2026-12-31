@@ -4,11 +4,11 @@
 
 use std::{convert::TryFrom, sync::Arc};
 
-use sealed_values::{Cipher, SealedValue, StreamKey};
+use sealed_values::{Cipher, OuterCipher, SealedValue, StreamKey};
 use zeroize::Zeroizing;
 
 use crate::{
-    config::InnerCipherConfig,
+    config::{InnerCipherConfig, OuterCipherConfig},
     crypt::CryptographyError,
     db::{DatabaseOpenError, ValueError},
 };
@@ -50,7 +50,26 @@ pub(crate) trait InnerEncryptor {
     fn protect(&mut self, value: &SealedValue) -> Result<String, CryptographyError>;
 }
 
+impl OuterCipherConfig {
+    pub(crate) fn cipher(&self) -> OuterCipher {
+        match self {
+            OuterCipherConfig::AES256 => OuterCipher::Aes256,
+            OuterCipherConfig::Twofish => OuterCipher::Twofish,
+            OuterCipherConfig::ChaCha20 => OuterCipher::ChaCha20,
+        }
+    }
+}
+
 impl InnerCipherConfig {
+    /// The cipher that a file's key for its protected values is for.
+    pub(crate) fn of_key(key: Option<&StreamKey>) -> Self {
+        match key.map(StreamKey::cipher) {
+            None => InnerCipherConfig::Plain,
+            Some(Cipher::Salsa20) => InnerCipherConfig::Salsa20,
+            Some(Cipher::ChaCha20) => InnerCipherConfig::ChaCha20,
+        }
+    }
+
     pub(crate) fn get_cipher(&self, key: &[u8]) -> Result<Box<dyn InnerCipher>, CryptographyError> {
         let key = self.cipher().map(|cipher| StreamKey::new(cipher, key));
         Ok(Box::new(InnerStream::new(key.transpose()?)))

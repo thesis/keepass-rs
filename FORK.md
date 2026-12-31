@@ -96,7 +96,7 @@ Add a line when the fork takes over the work of another upstream file.
 The `Upstream Merge` workflow runs every week. It merges `upstream/master`
 into `kin` on the runner. Then it runs the interface check and the counterpart
 check against the new base, the tests with and without the feature `sealed`,
-and the comparison with upstream's code.
+the comparison with upstream's code, and each fuzz target for three minutes.
 The run fails when the merge conflicts or when one of these fails. After a merge
 without conflicts, all of them run, whatever the others say. It pushes nothing.
 To take a new upstream:
@@ -162,9 +162,9 @@ merge keeps both:
 ```
 
 The feature `sealed` turns on what the fork adds: protected values that stay
-encrypted in memory, a key to keep between opens and saves, and an open that
-can be stopped. A file is still decrypted, and a new one encrypted, in
-ordinary memory.
+encrypted in memory, a KDBX4 file that is decrypted in locked memory, a key to
+keep between opens and saves, and an open that can be stopped. A new file is
+still encrypted in ordinary memory.
 
 Without the feature, this crate is upstream's, with upstream's names and
 types, and the few fixes that the sections below list. It wipes what upstream
@@ -179,11 +179,11 @@ The fork's code is in these files:
 ```
 src/sealed/                      the values, their accessors, keys, cancelling
 src/format/kdbx4/sealed.rs       the KDBX4 reader and writer
-src/format/kdbx4/payload.rs      what the reader decrypts, in ordinary memory
 src/format/xml_db/deferred.rs    reads and writes the XML
 src/variant.rs                   names that differ between the builds
 sealed/                          the crate `sealed-values`, with all the unsafe code
 upstream/                        this crate without the feature, for tests alone
+fuzz/                            compares `sealed-values` with upstream's code on any input
 ```
 
 The feature only adds protection. Cargo builds a package once, with every
@@ -304,23 +304,21 @@ This needs the feature `sealed` too.
   &dyn Fn() -> bool` check. The open consults it at least once per megabyte of
   each stage that scales with the file: reading the source, checking the HMAC
   block stream (inside a block too, so one large block is checked in pieces),
-  decrypting, decompressing, copying each attachment out of the inner header,
-  the XML parse (which reads through a reader that fails once `proceed` says
-  stop), and wiping the buffers. Once `proceed` returns false the open stops
-  at that point and fails with the new `DatabaseOpenError::Cancelled`. A
-  caller uses it to drop an open whose reason went away mid-way, such as a
-  password manager that locks while a save reads its file back.
+  decrypting and decompressing, the XML parse (which reads through a reader
+  that fails once `proceed` says stop), and wiping the XML. Once `proceed`
+  returns false the open stops at that point and fails with the new
+  `DatabaseOpenError::Cancelled`. A caller uses it to drop an open whose
+  reason went away mid-way, such as a password manager that locks while a save
+  reads its file back.
 - **`src/sealed/cancel.rs`** (new): the `Cancel` check, the chunk size, the
   reader the XML parse reads through, and a chunked wipe.
-- **The KDBX4 open** (`src/format/kdbx4/payload.rs`, new) works in bounded
-  steps with the libraries' own primitives: HMAC per piece of a block, CBC
-  `decrypt_blocks` and ChaCha20 `apply_keystream` in place per megabyte with
-  the PKCS #7 padding stripped from the last block, and `GzDecoder` read a
-  megabyte at a time into a buffer sized from the gzip trailer. All opens of a
-  KDBX4 file run the same code, most with a check that never cancels.
-- **Wiping**: every KDBX4 open zeroes the decrypted payload, the decompressed
-  payload and the inner stream key on every exit. Attachments move into the
-  `Database`, and the XML is parsed where it sits.
+- **The KDBX4 open** (`src/format/kdbx4/sealed.rs`) checks and decrypts with
+  the crate for sealed values, which takes a `proceed` check of its own. All
+  opens of a KDBX4 file run the same code, most with a check that never
+  cancels.
+- **Wiping**: every KDBX4 open zeroes the decrypted XML on every exit. What
+  else is in the payload never comes to ordinary memory, except attachments
+  that the file does not mark protected. They move into the `Database`.
 
 Largest work between two consultations, measured in release on a database with
 a 64 MiB attachment (`longest_gap_between_consultations`): about 4 to 6 ms, a
@@ -357,18 +355,14 @@ every block as it is freed, and looks there for the protected values, the
 document and the inner stream key.
 
 The inner stream key opens every protected value. It sits in a KDBX4 file's
-decrypted payload, next to the XML that holds them. The parser copies it into
-a buffer that is zeroed on drop and zeroes it in the payload at once. The
-hashes and ciphers that take the key zero their state on drop, which needs the
-`zeroize` features `sealed/Cargo.toml` turns on. `src/sealed/zeroed.rs` does
-not compile without them.
+decrypted payload, next to the XML that holds them. The crate for sealed
+values takes the payload apart in locked memory, and gives out the key and the
+protected attachments sealed.
 
 What still leaves copies in freed memory:
 
-- gunzip's window, 32 KiB, for a compressed file. It can hold the inner stream
-  key, and an attachment that a KDBX4 file marks protected, since the payload
-  has attachments in the clear.
-- The buffers that build a payload on save. They hold the same.
+- The buffers that build a payload on save. They hold the inner stream key and
+  the protected attachments.
 - The keys that the password and the KDF give, and the parts of a key file.
 - The KDBX3 open. It shares the XML code, but its decrypted payload is in
   plain vectors. The file's header carries the inner stream key beside it, not
@@ -409,6 +403,17 @@ alone: it leaks what it opens.
 
 `src/sealed/mod.rs` (new) is what the parsers and the writer use of the crate.
 
+The crate also reads all of a KDBX4 file but its header and its XML. The keys
+of the file, and all of its payload but the XML and the attachments that are
+not protected, stay in locked memory. An open fails with `SecureMemory` when
+it cannot lock enough, unless the program allows ordinary memory. For a
+compressed file it takes about 96 kB. A damaged inner header is
+`Kdbx4InnerHeaderError::Invalid`, since the crate does not say what is wrong
+with it.
+
+A `TransformedKey` is in locked memory or is an error too, with the same
+exception.
+
 A program can choose to go on where memory cannot be locked, by a call to
 `keepass::allow_ordinary_memory` at its start. Then what was refused locked
 memory uses ordinary memory, and wipes it after use. `keepass::protection`
@@ -419,7 +424,8 @@ crate, so that a program need not depend on it.
 
 `tests/refused_memory.rs` (new) checks that refused memory is an error in
 every one of these, and that none is left once the program allows ordinary
-memory.
+memory. `tests/low_lock_limit.rs` (new) does the same for a compressed file
+and a limit of 64 kB.
 
 The crate has all the fork's unsafe code outside tests. Its `Sealed values`
 workflow runs the tests on each system it supports, looks for secrets in the
@@ -431,6 +437,16 @@ process's own memory, and on Linux looks at memory after every instruction.
 without it side by side, in one test program. Every KDBX4 file in
 `tests/resources` has the same values in both, and the same changes and merges
 give the same values.
+
+`fuzz/` has targets for cargo-fuzz. They give the same file to `sealed-values`
+and to upstream's reader, and compare what the two return. `cargo test
+--release` there does the same on made-up input, without a fuzzer.
+
+One difference is upstream's fault, and the comparison allows it: after a
+Twofish file, upstream's reader leaves the padding of the cipher at the end of
+the payload. Upstream has fixed that since. `same_xml` and
+`reads_into_padding` in `fuzz/src/lib.rs` go away with the merge that brings
+the fix.
 
 ## Timestamps: jiff, not chrono
 

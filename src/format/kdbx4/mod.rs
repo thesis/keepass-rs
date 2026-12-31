@@ -3,8 +3,6 @@
 mod dump;
 mod parse;
 #[cfg(feature = "sealed")]
-mod payload;
-#[cfg(feature = "sealed")]
 pub(crate) mod sealed;
 
 use crate::{

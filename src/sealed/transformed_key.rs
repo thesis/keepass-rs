@@ -8,7 +8,8 @@
 //! a later open of the same on-disk database state — and, together with the KDF
 //! seed a save minted (see [`CapturedKdf`]), on a later save too.
 
-use shrouded::{Expose, ShroudError, ShroudedArray};
+use sealed_values::secret_memory;
+use shrouded::{Expose, ExposeMut, ShroudError, ShroudedArray};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
@@ -23,15 +24,25 @@ use crate::{
 /// Holding it is equivalent in power to holding the composite key (password +
 /// keyfile) for one specific on-disk state, so it is treated as a secret: the
 /// bytes live in `shrouded` secure memory (mlock'd, guard-paged, excluded from
-/// core dumps via `MADV_DONTDUMP`, zeroized on drop). There is deliberately no
+/// core dumps via `MADV_DONTDUMP`, zeroized on drop) unless the program allowed
+/// less, see [`crate::allow_ordinary_memory`]. There is deliberately no
 /// `Clone` and no `Display`.
 pub struct TransformedKey(ShroudedArray<32>);
 
 impl TransformedKey {
     /// Wrap raw transformed-key bytes (e.g. read back from a cache). `bytes` is
     /// zeroized as it moves into secure memory.
+    ///
+    /// Refused memory is an error here as for a protected value, unless the
+    /// program called [`crate::allow_ordinary_memory`].
     pub fn from_bytes(bytes: [u8; 32]) -> Result<Self, ShroudError> {
-        Ok(Self(ShroudedArray::from_array(bytes)?))
+        Self::copy_of(&Zeroizing::new(bytes))
+    }
+
+    fn copy_of(bytes: &[u8; 32]) -> Result<Self, ShroudError> {
+        let mut key = secret_memory(ShroudedArray::new_with_policy)?;
+        key.expose_mut().copy_from_slice(bytes);
+        Ok(Self(key))
     }
 
     /// Run the KDF over the composite key, which is the expensive step.
@@ -48,7 +59,7 @@ impl TransformedKey {
         let mut key = kdf_config
             .get_kdf_seeded(kdf_seed)
             .transform_key(&composite_key)?;
-        let kept = Self::from_bytes(key.0);
+        let kept = Self::copy_of(&key.0);
         key.as_mut_slice().zeroize();
         Ok(kept?)
     }

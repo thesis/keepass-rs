@@ -25,8 +25,8 @@ fork-only  tests/transformed_key.rs       open and save with a captured key
 22         src/db/open.rs                 names the readers through src/variant.rs; two errors of the feature `sealed`
 26         src/db/save.rs                 jiff DateTime; errors of the feature `sealed`
 8          src/format/kdbx4/dump.rs       the writer of the feature `sealed` takes the place of this one
-19         src/format/kdbx4/mod.rs        the feature `sealed` leaves some of this unused; test passwords read from a file
-25         src/format/kdbx4/parse.rs      header length checks; the reader of the feature `sealed` takes the place of this one
+17         src/format/kdbx4/mod.rs        the feature `sealed` leaves some of this unused; test passwords read from a file
+30         src/format/kdbx4/parse.rs      header length checks; the reader of the feature `sealed` takes the place of this one
 22         src/lib.rs                     the fork's modules and exports
 
 ## Cancellable open
@@ -71,6 +71,7 @@ fork-only  .github/workflows/sealed-values.yml  tests the crate on each system i
 5          tests/attachment_history.rs    with `sealed`, upstream's names for tests
 5          tests/binary_pool.rs           with `sealed`, upstream's names for tests
 5          tests/spec_round_trip.rs       with `sealed`, upstream's names for tests
+fork-only  tests/low_lock_limit.rs        an open and a save under a limit of 64 kB of locked memory
 fork-only  tests/refused_memory.rs        refused memory is an error
 7          src/crypt/mod.rs               an error of the feature `sealed`
 
@@ -141,7 +142,6 @@ fork-only  .github/workflows/upstream-merge.yml tries a merge of upstream every 
 ## The feature `sealed`
 
 fork-only  .github/workflows/features.yml tests the build without the feature, more builds with it, and compares the two
-fork-only  src/format/kdbx4/payload.rs    decrypts and takes apart a payload in cancellable megabyte steps
 fork-only  src/format/kdbx4/sealed.rs     the KDBX4 reader and writer
 fork-only  src/sealed/accessors.rs        the getters of entries and groups, with names of their own
 fork-only  src/sealed/cancel.rs           the cancel check, the reader the XML parse uses, the chunked wipe

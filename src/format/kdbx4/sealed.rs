@@ -1,17 +1,24 @@
-//! Reads and writes KDBX4 for the feature `sealed`: protected values stay encrypted, a caller can keep
-//! the key that the KDF makes, and can stop an open.
+//! Reads KDBX4 with `sealed-values`: keys, protected values and what they are decrypted from stay in
+//! locked memory. It writes KDBX4 in ordinary memory.
 //!
 //! Downstream fork addition; see `FORK.md`. It takes the place of `decrypt_kdbx4`, `parse_kdbx4` and
 //! `dump_kdbx4` in parse.rs and dump.rs. The outer header is still read and written there.
 
-use super::{parse::parse_outer_header, payload::Payload, KDBX4OuterHeader, Kdbx4OpenError};
+use sealed_values::{Attachment, Encoding, FileKeys, Payload};
+use zeroize::Zeroizing;
+
+use super::{parse::parse_outer_header, KDBX4OuterHeader, Kdbx4InnerHeaderError, Kdbx4OpenError};
 use crate::{
-    config::{DatabaseConfig, InnerCipherConfig, KdfConfig},
-    crypt,
-    db::{Database, DatabaseFormatError, DatabaseOpenError, Value},
-    format::{xml_db::deferred::parse_xml_cancellable, DatabaseVersion},
-    key::DatabaseKey,
-    sealed::{cancel::Cancel, read::refused_memory, InnerCipher},
+    config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, InnerCipherConfigError, KdfConfig},
+    crypt::{self, CryptographyError},
+    db::{Database, DatabaseFormatError, DatabaseOpenError, Value, ValueError},
+    format::{hmac_block_stream::BlockStreamError, xml_db::deferred::parse_xml_cancellable, DatabaseVersion},
+    key::{DatabaseKey, DatabaseKeyError},
+    sealed::{
+        cancel::{wipe, Cancel, Cancelled},
+        read::refused_memory,
+        InnerCipher, InnerStream,
+    },
     TransformedKey,
 };
 #[cfg(feature = "save_kdbx4")]
@@ -87,13 +94,8 @@ pub(crate) fn decrypt_kdbx4(
     let file = Kdbx4File::parse(data)?;
     let key = file.derive_key(db_key)?;
     let payload = file.decrypt(&key, &Cancel::never())?;
-    let config = file.config(payload.inner_cipher_config);
-    Ok((
-        config,
-        payload.attachments,
-        payload.inner_cipher,
-        payload.xml.to_vec(),
-    ))
+    let (config, attachments, stream, mut xml) = file.contents(payload);
+    Ok((config, attachments, Box::new(stream), std::mem::take(&mut *xml)))
 }
 
 /// A KDBX4 file with a header that is not damaged. Nothing has checked the key or decrypted it.
@@ -154,45 +156,87 @@ impl<'a> Kdbx4File<'a> {
 
     /// Check the key, then decrypt and decompress the payload. It asks `cancel` before each megabyte.
     fn decrypt(&self, key: &TransformedKey, cancel: &Cancel<'_>) -> Result<Payload, DatabaseOpenError> {
-        Payload::read(
-            &self.header,
-            self.header_data,
-            self.header_hmac,
-            self.blocks,
-            key,
-            cancel,
-        )
-        .map_err(refused_memory)
+        let go_on = || cancel.checkpoint().is_ok();
+        let keys = FileKeys::new(&self.header.master_seed, key.as_bytes())?;
+        if !keys.check_header(self.header_data, self.header_hmac)? {
+            return Err(DatabaseKeyError::IncorrectKey.into());
+        }
+        let blocks = keys.read_blocks(self.blocks, &go_on).map_err(payload_error)?;
+        let encoding = Encoding {
+            cipher: self.header.outer_cipher_config.cipher(),
+            iv: &self.header.outer_iv,
+            gzip: self.header.compression_config == CompressionConfig::GZip,
+        };
+        keys.read_payload(encoding, &blocks, &go_on)
+            .map_err(payload_error)
     }
 
-    fn config(self, inner_cipher_config: InnerCipherConfig) -> DatabaseConfig {
-        DatabaseConfig {
+    /// The parts of the database, without the attachments in the XML.
+    #[allow(clippy::type_complexity)]
+    fn contents(
+        self,
+        payload: Payload,
+    ) -> (
+        DatabaseConfig,
+        Vec<Value<Vec<u8>>>,
+        InnerStream,
+        Zeroizing<Vec<u8>>,
+    ) {
+        let config = DatabaseConfig {
             version: self.version,
             outer_cipher_config: self.header.outer_cipher_config,
             compression_config: self.header.compression_config,
-            inner_cipher_config,
+            inner_cipher_config: InnerCipherConfig::of_key(payload.key.as_ref()),
             kdf_config: self.header.kdf_config,
             public_custom_data: self.header.public_custom_data,
-        }
+        };
+        let attachments = payload
+            .attachments
+            .into_iter()
+            .map(|attachment| match attachment {
+                Attachment::Plain(data) => Value::unprotected(data),
+                Attachment::Sealed(data) => Value::Protected(data),
+            });
+        (
+            config,
+            attachments.collect(),
+            InnerStream::new(payload.key),
+            payload.xml,
+        )
     }
 
     fn open(self, key: &TransformedKey, cancel: &Cancel<'_>) -> Result<Database, DatabaseOpenError> {
-        let mut payload = self.decrypt(key, cancel)?;
-        let config = self.config(payload.inner_cipher_config);
+        let payload = self.decrypt(key, cancel)?;
+        let (config, attachments, mut stream, mut xml) = self.contents(payload);
 
-        let mut db = parse_xml_cancellable(
-            &payload.xml,
-            payload.attachments,
-            &mut *payload.inner_cipher,
-            cancel,
-        )
-        .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::Xml(e))))
-        .map_err(refused_memory)?;
-        payload.xml.wipe(cancel)?;
+        let mut db = parse_xml_cancellable(&xml, attachments, &mut stream, cancel)
+            .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::Xml(e))))
+            .map_err(refused_memory)?;
+        wipe(&mut xml, cancel).map_err(|Cancelled| DatabaseOpenError::Cancelled)?;
 
         db.config = config;
         Ok(db)
     }
+}
+
+/// An error of the block stream or of what is in it.
+fn payload_error(error: ValueError) -> DatabaseOpenError {
+    let format = match error {
+        ValueError::Cancelled => return DatabaseOpenError::Cancelled,
+        ValueError::Iv => return CryptographyError::from(cipher::InvalidLength).into(),
+        ValueError::Padding => return CryptographyError::from(cipher::block_padding::Error).into(),
+        ValueError::Gzip => {
+            return std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid gzip stream").into()
+        }
+        ValueError::Truncated => BlockStreamError::Eof.into(),
+        ValueError::BlockMac(block_index) => BlockStreamError::BlockHashMismatch { block_index }.into(),
+        ValueError::InnerHeader => Kdbx4InnerHeaderError::Invalid.into(),
+        ValueError::InnerCipher(id) => {
+            Kdbx4InnerHeaderError::from(InnerCipherConfigError::InvalidInnerCipherID { cid: id }).into()
+        }
+        error => return DatabaseOpenError::SecureMemory(error),
+    };
+    DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(format))
 }
 
 /// Read the KDF parameters from the outer header, without a key.
