@@ -157,7 +157,7 @@ mod tests {
             let mut entry = root.add_entry();
             entry.edit(|e| {
                 e.set_unprotected(fields::TITLE, format!("entry {}", n));
-                e.set_protected(fields::PASSWORD, format!("secret {}", n));
+                e.protect(fields::PASSWORD, format!("secret {}", n)).unwrap();
                 // Enough text for the XML to span several steps too.
                 e.set_unprotected(fields::NOTES, "note ".repeat(100));
             });
@@ -174,7 +174,7 @@ mod tests {
             .collect();
         db.root_mut()
             .add_entry()
-            .add_attachment("blob.bin", Value::protected(attachment));
+            .add_attachment("blob.bin", Value::seal(attachment).unwrap());
 
         let mut bytes = Vec::new();
         let captured = db
@@ -215,9 +215,8 @@ mod tests {
                 };
                 assert_eq!(open(&counting).unwrap(), expected, "{}", what);
                 let total = calls.get();
-                // Reading, the blocks, decryption, decompression, the
-                // attachment's copy, the XML and the wipe each take
-                // several steps.
+                // The XML and the wipe take several steps each. What is before them takes a
+                // megabyte at a time, and `tests/cancel_open.rs` covers its steps.
                 assert!(total > 20, "{}: {} consultations", what, total);
 
                 for allowed in 0..=total {

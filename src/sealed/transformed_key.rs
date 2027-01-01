@@ -9,9 +9,13 @@
 //! seed a save minted (see [`CapturedKdf`]), on a later save too.
 
 use shrouded::{Expose, ShroudError, ShroudedArray};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::config::KdfConfig;
+use crate::{
+    config::KdfConfig,
+    crypt::{calculate_sha256, CryptographyError},
+    key::{DatabaseKey, DatabaseKeyError},
+};
 
 /// The 32-byte post-KDF transformed key, before it is combined with the
 /// per-save master seed. This is the expensive Argon2id / AES-KDF output.
@@ -28,6 +32,25 @@ impl TransformedKey {
     /// zeroized as it moves into secure memory.
     pub fn from_bytes(bytes: [u8; 32]) -> Result<Self, ShroudError> {
         Ok(Self(ShroudedArray::from_array(bytes)?))
+    }
+
+    /// Run the KDF over the composite key, which is the expensive step.
+    pub(crate) fn derive<E>(db_key: &DatabaseKey, kdf_config: &KdfConfig, kdf_seed: &[u8]) -> Result<Self, E>
+    where
+        E: From<DatabaseKeyError> + From<CryptographyError> + From<ShroudError>,
+    {
+        #[cfg(feature = "challenge_response")]
+        let db_key = db_key.clone().perform_challenge(kdf_seed)?;
+
+        let key_elements = db_key.get_key_elements()?;
+        let key_elements: Vec<&[u8]> = key_elements.iter().map(|v| &v[..]).collect();
+        let composite_key = calculate_sha256(&key_elements);
+        let mut key = kdf_config
+            .get_kdf_seeded(kdf_seed)
+            .transform_key(&composite_key)?;
+        let kept = Self::from_bytes(key.0);
+        key.as_mut_slice().zeroize();
+        Ok(kept?)
     }
 
     /// The raw 32 transformed-key bytes.

@@ -16,6 +16,8 @@
 use keepass::{Database, DatabaseKey};
 
 mod common;
+#[cfg(feature = "sealed")]
+use common::upstream_names::*;
 
 fn key() -> DatabaseKey {
     DatabaseKey::new().with_password(common::demo_password())

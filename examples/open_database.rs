@@ -2,6 +2,12 @@
 use keepass::{db::fields, error::DatabaseOpenError, Database, DatabaseKey};
 use std::fs::File;
 
+#[cfg(feature = "sealed")] // where these getters are for tests alone
+#[path = "../tests/common/upstream_names.rs"]
+mod upstream_names;
+#[cfg(feature = "sealed")]
+use upstream_names::*;
+
 fn main() -> Result<(), DatabaseOpenError> {
     // Open KeePass database using a password (keyfile is also supported)
     let mut file = File::open("tests/resources/test_db_with_password.kdbx")?;

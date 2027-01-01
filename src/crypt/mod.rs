@@ -12,6 +12,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use thiserror::Error;
 
+#[cfg_attr(feature = "sealed", allow(dead_code))] // `sealed` has the ciphers of KDBX4
 pub(crate) mod ciphers;
 pub(crate) mod kdf;
 
@@ -78,4 +79,9 @@ pub enum CryptographyError {
     /// Errors related to the Argon2 key derivation function
     #[error(transparent)]
     Argon2(#[from] argon2::Error),
+
+    /// A protected value could not be opened or sealed
+    #[cfg(feature = "sealed")]
+    #[error(transparent)]
+    Value(#[from] crate::db::ValueError),
 }

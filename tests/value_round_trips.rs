@@ -8,6 +8,8 @@ use keepass::db::{fields, CustomDataItem, CustomDataValue, Database};
 use keepass::DatabaseKey;
 
 mod common;
+#[cfg(feature = "sealed")]
+use common::upstream_names::*;
 
 /// A new database with a cheap KDF. The default one runs 50 Argon2 passes on each save and open,
 /// which is slow under the emulator CI runs the 32-bit tests in.

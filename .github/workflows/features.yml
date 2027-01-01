@@ -1,0 +1,89 @@
+---
+name: Features
+
+# The CI on Pull Requests workflow, which is upstream's, runs the tests with
+# all features, `sealed` too. This one runs them without `sealed`, which is
+# upstream's code. FORK.md describes the two builds.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  RUSTFLAGS: -D warnings -A deprecated
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  without-sealed:
+    name: Test without sealed on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      # The tests that run keepassxc-cli are skipped where there is none.
+      - name: install keepassxc
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y keepassxc
+      - name: run cargo test without the feature
+        shell: bash
+        run: cargo test --features "$(sh fork/features.sh)"
+
+  without-sealed-armv7:
+    name: Test without sealed on armv7
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-musleabihf
+      - name: install cross
+        run: cargo install cross --version 0.2.5 --locked
+      - name: run cross test without the feature
+        run: >-
+          cross test --release --target armv7-unknown-linux-musleabihf
+          --features "$(sh fork/features.sh)"
+
+  # Upstream's workflow has these without the feature.
+  sealed:
+    name: Build and test sealed on WASM32
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: install wasm-pack
+        run: cargo install wasm-pack --locked
+      - name: run the tests in Node
+        run: wasm-pack test --node -- --features sealed
+
+  oldest-rust:
+    name: Build sealed with the oldest Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - name: run cargo check
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+        run: cargo +1.89.0 check --all-features

@@ -6,7 +6,8 @@
 //! See <https://keepass.info/help/download/KDBX_XML.xsd> for an XML schema.
 
 pub mod custom_serde;
-mod deferred;
+#[cfg(feature = "sealed")]
+pub(crate) mod deferred;
 pub mod entry;
 pub mod group;
 pub mod meta;
@@ -22,43 +23,27 @@ use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 use uuid::Uuid;
 
+#[cfg(feature = "save_kdbx4")]
+use crate::{crypt::CryptographyError, db::DatabaseSaveError, variant::InnerEncryptor as Cipher};
 use crate::{
-    crypt::ciphers::Cipher,
     db::{GroupId, Value},
     format::xml_db::{
         custom_serde::cs_opt_string, entry::UnprotectError, group::Group, meta::Meta, timestamp::Timestamp,
     },
+    variant::ProtectedValues,
 };
-#[cfg(feature = "save_kdbx4")]
-use crate::{crypt::CryptographyError, db::DatabaseSaveError};
 
+#[cfg(feature = "sealed")]
+pub(crate) use deferred::parse_xml;
+#[cfg(not(feature = "sealed"))]
 pub fn parse_xml(
     data: &[u8],
     header_attachments: &[Value<Vec<u8>>],
-    inner_decryptor: &mut dyn Cipher,
+    inner_decryptor: &mut dyn crate::variant::InnerCipher,
 ) -> Result<crate::db::Database, ParseXmlError> {
-    let (data, mut protected) =
-        protected::unprotect_xml(data, inner_decryptor, &crate::cancel::Cancel::never())?;
-    let kdbx: KeePassFile = protected.deserialize(data.as_slice())?;
-    kdbx.xml_to_db(header_attachments.to_vec(), &mut protected)
-}
-
-/// [`parse_xml`], consulting `cancel` before each
-/// [`CHUNK`](crate::cancel::CHUNK) of the document that the decryption of
-/// protected values passes over, and with the parser reading the result
-/// through a reader that consults it as often and fails once it says stop.
-/// The caller tells a cancel from a fault by asking `cancel`. It takes the
-/// attachments by value, so they move into the database without a copy.
-pub(crate) fn parse_xml_cancellable(
-    data: &[u8],
-    header_attachments: Vec<Value<Vec<u8>>>,
-    inner_decryptor: &mut dyn Cipher,
-    cancel: &crate::cancel::Cancel<'_>,
-) -> Result<crate::db::Database, ParseXmlError> {
-    let (data, mut protected) = protected::unprotect_xml(data, inner_decryptor, cancel)?;
-    let reader = crate::cancel::CancellableSlice::new(&data, cancel);
-    let kdbx: KeePassFile = protected.deserialize(reader)?;
-    kdbx.xml_to_db(header_attachments, &mut protected)
+    let data = protected::unprotect_xml(data, inner_decryptor)?;
+    let kdbx: KeePassFile = quick_xml::de::from_reader(data.as_slice())?;
+    kdbx.xml_to_db(header_attachments.to_vec(), &mut ProtectedValues)
 }
 
 /// Errors that can occur during parsing of the inner XML database of a KDBX file
@@ -80,11 +65,12 @@ pub enum ParseXmlError {
     DuplicateAttachmentId(usize),
 
     /// The caller cancelled the open while the XML was being read.
+    #[cfg(feature = "sealed")]
     #[error("Cancelled while parsing XML")]
     Cancelled,
 }
 
-#[cfg(feature = "save_kdbx4")]
+#[cfg(all(feature = "save_kdbx4", not(feature = "sealed")))]
 #[allow(clippy::type_complexity)]
 pub fn to_xml(
     db: &crate::db::Database,
@@ -125,12 +111,12 @@ struct KeePassFile {
 }
 
 impl KeePassFile {
-    /// Convert from XML representation, which has a token for each of the `protected` values, to
-    /// database representation.
+    /// Convert from XML representation, with its protected values already decrypted, to database
+    /// representation.
     fn xml_to_db(
         mut self,
         header_attachments: Vec<Value<Vec<u8>>>,
-        protected: &mut deferred::ProtectedValues,
+        protected: &mut ProtectedValues,
     ) -> Result<crate::db::Database, ParseXmlError> {
         let mut db = crate::db::Database::new_with_root_id(GroupId::from_uuid(self.root.group.uuid.0));
 
@@ -360,6 +346,9 @@ pub struct DeletedObject {
 #[allow(clippy::unwrap_used)]
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "sealed")]
+    use crate::upstream_names::*;
+    use crate::variant::InnerCipher as Cipher;
 
     use super::*;
 
@@ -639,6 +628,8 @@ mod tests {
         </KeePassFile>"#;
         let mut cipher = crate::config::InnerCipherConfig::Plain.get_cipher(&[]).unwrap();
         let db = parse_xml(xml.as_bytes(), &[], &mut *cipher).unwrap();
+        #[cfg(feature = "sealed")]
+        let mut cipher = Box::new(crate::sealed::Protector(None));
         let kdbx = KeePassFile::db_to_xml(&db, &mut *cipher).unwrap();
         let xml = quick_xml::se::to_string_with_root("DeletedObjects", &kdbx.root.deleted_objects).unwrap();
         assert!(xml.contains("<DeletionTime>io8Y4g4AAAA=</DeletionTime>"));

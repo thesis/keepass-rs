@@ -214,6 +214,7 @@ impl GroupRef<'_> {
         self.groups().find(|g| g.name.eq_ignore_ascii_case(name))
     }
 
+    #[cfg(not(feature = "sealed"))]
     /// Find a contained entry by title, case-insensitively.
     pub fn entry_by_name(&self, title: &str) -> Option<EntryRef<'_>> {
         self.entries().find(|e| {
@@ -443,6 +444,7 @@ impl GroupMut<'_> {
         gid.map(move |id| GroupMut::new(self.database, id))
     }
 
+    #[cfg(not(feature = "sealed"))]
     /// Find a contained entry by title, case-insensitively, and return a mutable reference to it.
     pub fn entry_by_name_mut(&mut self, title: &str) -> Option<EntryMut<'_>> {
         let eid = self.as_ref().entries().find_map(|e| {
@@ -790,6 +792,8 @@ pub struct CannotDeleteRootError;
 #[allow(clippy::unwrap_used)]
 mod group_tests {
     use crate::db::fields;
+    #[cfg(feature = "sealed")]
+    use crate::upstream_names::*;
     use crate::Database;
 
     #[test]

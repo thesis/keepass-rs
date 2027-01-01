@@ -3,19 +3,19 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "save_kdbx4")]
-use crate::crypt::{ciphers::Cipher, CryptographyError};
-#[cfg(feature = "save_kdbx4")]
 use crate::format::xml_db::tags::join_tags;
+#[cfg(feature = "save_kdbx4")]
+use crate::{crypt::CryptographyError, variant::InnerEncryptor as Cipher};
 use crate::{
     db::{EntryId, GroupId},
     format::xml_db::{
         custom_serde::{cs_opt_bool, cs_opt_fromstr, cs_opt_string, cs_opt_text},
-        deferred::ProtectedValues,
         entry::{Entry, UnprotectError},
         tags::split_tags,
         times::Times,
         UUID,
     },
+    variant::ProtectedValues,
 };
 
 #[derive(Debug, Serialize, Deserialize)]

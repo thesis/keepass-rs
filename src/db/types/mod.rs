@@ -8,6 +8,7 @@ pub(crate) mod history;
 pub(crate) mod icon;
 pub(crate) mod meta;
 pub(crate) mod times;
+#[cfg(not(feature = "sealed"))]
 pub(crate) mod value;
 
 use std::collections::{HashMap, HashSet};
@@ -25,7 +26,14 @@ pub use history::History;
 pub use icon::{CustomIcon, CustomIconId, CustomIconMut, CustomIconNotFoundError, CustomIconRef, Icon};
 pub use meta::{MemoryProtection, Meta};
 pub use times::Times;
+#[cfg(not(feature = "sealed"))]
 pub use value::Value;
+
+#[cfg(feature = "sealed")]
+pub use crate::sealed::{
+    revealed::{Revealed, Secret, ValueError},
+    value::Value,
+};
 
 use crate::config::DatabaseConfig;
 

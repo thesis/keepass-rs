@@ -4,6 +4,8 @@ mod common;
 
 #[allow(missing_docs, clippy::expect_used, clippy::unwrap_used)]
 mod entry_tests {
+    #[cfg(feature = "sealed")]
+    use crate::common::upstream_names::*;
     use keepass::{db::DatabaseOpenError, Database, DatabaseKey};
     use std::{fs::File, path::Path};
     use uuid::uuid;

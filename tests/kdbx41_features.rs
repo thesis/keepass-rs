@@ -16,6 +16,8 @@ use keepass::{
 };
 
 mod common;
+#[cfg(feature = "sealed")]
+use common::upstream_names::*;
 
 fn fast_kdbx41_config() -> DatabaseConfig {
     let mut cfg = DatabaseConfig::default();

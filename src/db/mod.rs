@@ -4,7 +4,12 @@
 //! loaded from a file using [Database::open]. The example uses explicit type annotations to show
 //! what is happening, but these can be omitted in your own code.
 //!
-//! ```
+#![cfg_attr(
+    feature = "sealed",
+    doc = "With the feature `sealed`, `protect` is the name for `set_protected`.\n"
+)]
+#![cfg_attr(feature = "sealed", doc = "```ignore")]
+#![cfg_attr(not(feature = "sealed"), doc = "```")]
 //! use keepass::{Database, db::{fields, AttachmentMut, EntryMut, GroupMut, Value}};
 //! # fn main() {
 //! let mut db = Database::new();

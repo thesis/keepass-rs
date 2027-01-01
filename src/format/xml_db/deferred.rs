@@ -9,12 +9,30 @@ use std::{convert::Infallible, io::BufRead, mem, ops::Range};
 use base64::{engine::general_purpose as base64_engine, Engine as _};
 use quick_xml::{
     de::{Deserializer, EntityResolver, PredefinedEntityResolver},
-    events::{BytesStart, BytesText},
+    events::{BytesStart, BytesText, Event},
+    Reader, XmlVersion,
 };
+use sealed_values::SealedValue;
 use serde::de::DeserializeOwned;
+use shrouded::Expose;
 use zeroize::Zeroizing;
 
-use crate::cancel::{Cancel, Cancelled, CHUNK};
+use super::{
+    entry::UnprotectError,
+    protected::{is_protected, read_value_text, ValueText, WHITESPACE_BASE64},
+    KeePassFile, ParseXmlError,
+};
+use crate::{
+    compression::{Compression, GZipCompression},
+    crypt::CryptographyError,
+    db::{Database, Value, ValueError},
+    sealed::{
+        cancel::{Cancel, CancellableSlice, Cancelled, CHUNK},
+        InnerCipher,
+    },
+};
+#[cfg(feature = "save_kdbx4")]
+use crate::{db::DatabaseSaveError, sealed::InnerEncryptor};
 
 /// The elements that tell where a protected value goes, by local name, as serde matches them.
 #[derive(Clone, Copy)]
@@ -38,17 +56,17 @@ impl From<&BytesStart<'_>> for Element {
     }
 }
 
-/// The decrypted protected values of one document.
+/// The protected values of one document, encrypted.
 ///
 /// Each value has a token, which stands for it in the document. The token holds a random number
 /// drawn for this document, so text that was in the file cannot be a token.
 pub(crate) struct ProtectedValues {
     token_prefix: String,
-    /// The elements around the place in the document that the decryption has reached.
+    /// The elements around the place in the document that the pass has reached.
     open_elements: Vec<Element>,
     /// What to write in place of parts of the document, by where each part is, in document order.
     replacements: Vec<(Range<usize>, String)>,
-    values: Vec<Option<Zeroizing<Vec<u8>>>>,
+    values: Vec<Option<SealedValue>>,
     plain: PlainTexts,
 }
 
@@ -88,7 +106,12 @@ impl ProtectedValues {
     /// An entry's string and an attachment in `Meta/Binaries` get a token to [`take`](Self::take)
     /// the value with. No program is known to protect any other element, and the database has no
     /// protected type for one, so the others read as the Base64 text of the value.
-    pub(crate) fn defer(&mut self, element: &BytesStart<'_>, content: Range<usize>, value: Zeroizing<Vec<u8>>) {
+    pub(crate) fn defer(
+        &mut self,
+        element: &BytesStart<'_>,
+        content: Range<usize>,
+        value: SealedValue,
+    ) -> Result<(), ValueError> {
         let replacement = if value.is_empty() {
             String::new()
         } else {
@@ -98,13 +121,14 @@ impl ProtectedValues {
                     format!("{}{}", self.token_prefix, self.values.len() - 1)
                 }
                 _ => {
-                    let text = Zeroizing::new(base64_engine::STANDARD.encode(&*value));
+                    let text = Zeroizing::new(base64_engine::STANDARD.encode(value.reveal()?.expose()));
                     self.plain.texts.push(text);
                     format!("&{}{};", self.token_prefix, self.plain.texts.len() - 1)
                 }
             }
         };
         self.replacements.push((content, replacement));
+        Ok(())
     }
 
     /// Write `text` in place of what is at `at` in the document. The text goes into the document as it
@@ -142,9 +166,58 @@ impl ProtectedValues {
     }
 
     /// Take the value that `token` stands for. `None` when `token` is any other text.
-    pub(crate) fn take(&mut self, token: &str) -> Option<Zeroizing<Vec<u8>>> {
+    pub(crate) fn take(&mut self, token: &str) -> Option<SealedValue> {
         let index: usize = token.strip_prefix(&self.token_prefix)?.parse().ok()?;
         self.values.get_mut(index)?.take()
+    }
+
+    /// The value of an entry's string, whose text in the document is `text`.
+    pub(super) fn field(
+        &mut self,
+        text: String,
+        is_protected: bool,
+        whitespace_base64: bool,
+    ) -> Result<Value<String>, UnprotectError> {
+        if is_protected {
+            return match self.take(&text) {
+                Some(value) => Ok(Value::Protected(value)),
+                None => {
+                    let bytes = Zeroizing::new(base64_engine::STANDARD.decode(text)?);
+                    Ok(Value::Protected(
+                        SealedValue::seal(&bytes).map_err(CryptographyError::from)?,
+                    ))
+                }
+            };
+        }
+        if whitespace_base64 {
+            let bytes = base64_engine::STANDARD.decode(text)?;
+            return Ok(Value::unprotected(String::from_utf8_lossy(&bytes)));
+        }
+        Ok(Value::unprotected(text))
+    }
+
+    /// The attachment in `Meta/Binaries` whose text in the document is `text`.
+    pub(super) fn attachment(
+        &mut self,
+        text: String,
+        is_protected: bool,
+        is_compressed: bool,
+    ) -> Result<Value<Vec<u8>>, UnprotectError> {
+        let mut data = match self.take(&text) {
+            Some(value) if is_protected && !is_compressed => return Ok(Value::Protected(value)),
+            Some(value) => Zeroizing::new(value.reveal().map_err(CryptographyError::from)?.expose().to_vec()),
+            None => base64_engine::STANDARD.decode(text)?.into(),
+        };
+        // A self-closing element carries no gzip stream even when marked Compressed.
+        if is_compressed && !data.is_empty() {
+            data = GZipCompression.decompress(&data)?.into();
+        }
+        let data = mem::take(&mut *data);
+        if is_protected {
+            Ok(Value::seal(data).map_err(CryptographyError::from)?)
+        } else {
+            Ok(Value::unprotected(data))
+        }
     }
 
     /// Deserialize the document that has this list's tokens in it.
@@ -180,24 +253,157 @@ impl EntityResolver for PlainTexts {
     }
 }
 
-/// Convert a value to text as `String::from_utf8_lossy` does, without leaving a copy behind.
-pub(crate) fn into_string_lossy(mut value: Zeroizing<Vec<u8>>) -> String {
-    match String::from_utf8(mem::take(&mut *value)) {
-        Ok(text) => text,
-        Err(e) => {
-            let value = Zeroizing::new(e.into_bytes());
-            // The replacement character takes three bytes and stands for at least one, so the
-            // text never outgrows this.
-            let mut text = String::with_capacity(value.len().saturating_mul(3));
-            for chunk in value.utf8_chunks() {
-                text.push_str(chunk.valid());
-                if !chunk.invalid().is_empty() {
-                    text.push(char::REPLACEMENT_CHARACTER);
+/// Take out the content of every element marked `Protected="True"`. Returns a copy of the document
+/// with a token in place of each value, and the values the tokens stand for, still encrypted. In the copy, the text
+/// of every other `<String>`'s `<Value>` that is only whitespace is in base64, marked with
+/// [`WHITESPACE_BASE64`].
+///
+/// All protected values are encrypted with one key stream, in the order they have in the document.
+/// Deserializing loses that order: an entry's fields are collected into one list, whether they come
+/// before or after its history. So this has to happen first.
+///
+/// quick-xml's deserializer skips text that is only whitespace before it looks for an element's
+/// content, so `<Value Protected="False"> </Value>` and `<Value> </Value>` read as empty. It does
+/// so whatever `xml:space` says. The same text in base64 is not blank.
+///
+/// `cancel` is consulted each time the pass has moved [`CHUNK`] further into the document.
+pub(crate) fn unprotect_xml(
+    xml: &[u8],
+    inner_stream: &mut dyn InnerCipher,
+    cancel: &Cancel<'_>,
+) -> Result<(Zeroizing<Vec<u8>>, ProtectedValues), ParseXmlError> {
+    // The reader skips a byte order mark without counting it in its positions.
+    let xml = xml.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(xml);
+
+    let mut values = ProtectedValues::new().map_err(UnprotectError::from)?;
+
+    let mut reader = Reader::from_reader(xml);
+    let mut version = XmlVersion::Implicit1_0;
+    let mut in_string = false;
+    // An event the scan of a `<Value>`'s text read past, for this loop to handle.
+    let mut pending = None;
+    let mut next_check = 0u64;
+    loop {
+        if reader.buffer_position() >= next_check {
+            cancel.checkpoint().map_err(|_| ParseXmlError::Cancelled)?;
+            next_check = reader.buffer_position().saturating_add(CHUNK as u64);
+        }
+        let event = match pending.take() {
+            Some(event) => event,
+            None => reader.read_event().map_err(quick_xml::DeError::from)?,
+        };
+        match event {
+            Event::Start(element) if is_protected(&element)? => {
+                let content = reader
+                    .read_to_end(element.name())
+                    .map_err(quick_xml::DeError::from)?;
+                let (start, end) = (content.start as usize, content.end as usize);
+
+                #[allow(clippy::indexing_slicing)] // the reader's positions are within the document
+                let value = &xml[start..end];
+
+                let value = base64_engine::STANDARD
+                    .decode(value.trim_ascii())
+                    .map_err(UnprotectError::from)?;
+                let value = inner_stream.value(value).map_err(UnprotectError::from)?;
+
+                values
+                    .defer(&element, start..end, value)
+                    .map_err(CryptographyError::from)
+                    .map_err(UnprotectError::from)?;
+            }
+            Event::Start(element) if in_string && element.name().as_ref() == "Value" => {
+                if element
+                    .try_get_attribute(WHITESPACE_BASE64)
+                    .map_err(|e| quick_xml::DeError::from(quick_xml::Error::from(e)))?
+                    .is_some()
+                {
+                    return Err(quick_xml::DeError::Custom(format!(
+                        "reserved attribute {WHITESPACE_BASE64} on <Value>"
+                    ))
+                    .into());
+                }
+
+                let tag_end = reader.buffer_position() as usize;
+                match read_value_text(&mut reader, version)? {
+                    ValueText::Blank { text, end } => {
+                        // The start tag ends in `>`: put the attribute before it.
+                        let replacement = format!(
+                            " {WHITESPACE_BASE64}=\"True\">{}",
+                            base64_engine::STANDARD.encode(text)
+                        );
+                        values.replace(tag_end.saturating_sub(1)..end, replacement);
+                    }
+                    ValueText::Other { next } => {
+                        values.enter(&element);
+                        pending = next;
+                    }
                 }
             }
-            text
+            Event::Start(element) => {
+                in_string |= element.name().as_ref() == "String";
+                values.enter(&element);
+            }
+            Event::End(element) => {
+                in_string &= element.name().as_ref() != "String";
+                values.leave();
+            }
+            Event::Decl(decl) => {
+                version = decl.xml_version().map_err(quick_xml::DeError::from)?;
+            }
+            Event::Eof => break,
+            _ => {}
         }
     }
+
+    let document = values
+        .document(xml, cancel)
+        .map_err(|_| ParseXmlError::Cancelled)?;
+
+    Ok((document, values))
+}
+
+/// Parse an XML document. `header_attachments` are copied.
+pub(crate) fn parse_xml(
+    data: &[u8],
+    header_attachments: &[Value<Vec<u8>>],
+    inner_stream: &mut dyn InnerCipher,
+) -> Result<Database, ParseXmlError> {
+    parse_xml_cancellable(data, header_attachments.to_vec(), inner_stream, &Cancel::never())
+}
+
+/// [`parse_xml`], consulting `cancel` before each [`CHUNK`] of the document that the search for
+/// protected values passes over, and with the parser reading the result through a reader that consults
+/// it as often and fails once it says stop. The caller tells a cancel from a fault by asking `cancel`.
+/// It takes the attachments by value, so they move into the database without a copy.
+pub(crate) fn parse_xml_cancellable(
+    data: &[u8],
+    header_attachments: Vec<Value<Vec<u8>>>,
+    inner_stream: &mut dyn InnerCipher,
+    cancel: &Cancel<'_>,
+) -> Result<Database, ParseXmlError> {
+    let (data, mut protected) = unprotect_xml(data, inner_stream, cancel)?;
+    let reader = CancellableSlice::new(&data, cancel);
+    let kdbx: KeePassFile = protected.deserialize(reader)?;
+    kdbx.xml_to_db(header_attachments, &mut protected)
+}
+
+/// The XML of a database. It refers to each attachment by its place in the order of their IDs.
+#[cfg(feature = "save_kdbx4")]
+pub(crate) fn to_xml(
+    db: &Database,
+    protector: &mut dyn InnerEncryptor,
+) -> Result<Zeroizing<Vec<u8>>, DatabaseSaveError> {
+    let renumbered;
+    let db = if db.has_dense_attachment_ids() {
+        db
+    } else {
+        renumbered = db.with_dense_attachment_ids();
+        &renumbered
+    };
+    let kdbx = KeePassFile::db_to_xml(db, protector)?;
+    let xml = quick_xml::se::to_string_with_root("KeePassFile", &kdbx)?;
+    Ok(Zeroizing::new(xml.into_bytes()))
 }
 
 #[cfg(test)]
@@ -206,9 +412,8 @@ mod tests {
     use super::*;
     use crate::{
         config::InnerCipherConfig,
-        crypt::ciphers::Cipher,
-        db::{CustomDataValue, Database, Entry},
-        format::xml_db::{entry::UnprotectError, parse_xml, protected::unprotect_xml, ParseXmlError},
+        db::{CustomDataValue, Entry},
+        upstream_names::*,
     };
 
     const CIPHERS: [InnerCipherConfig; 3] = [
@@ -217,20 +422,18 @@ mod tests {
         InnerCipherConfig::ChaCha20,
     ];
 
-    fn cipher(config: &InnerCipherConfig) -> Box<dyn Cipher> {
+    fn stream(config: &InnerCipherConfig) -> Box<dyn InnerCipher> {
         config.get_cipher(b"key").unwrap()
     }
 
     /// Replace each `{{value}}` with its encrypted, Base64 form, in document order.
     fn encrypt(template: &str, config: &InnerCipherConfig) -> String {
-        let mut cipher = cipher(config);
+        let mut stream = stream(config);
         let mut parts = template.split("{{");
         let mut xml = parts.next().unwrap().to_string();
         for part in parts {
             let (value, rest) = part.split_once("}}").unwrap();
-            // decrypting and encrypting are the same for a stream cipher
-            let value = cipher.decrypt(value.as_bytes()).unwrap();
-            xml.push_str(&base64_engine::STANDARD.encode(value));
+            xml.push_str(&base64_engine::STANDARD.encode(stream.decrypt(value.as_bytes()).unwrap()));
             xml.push_str(rest);
         }
         xml
@@ -245,7 +448,7 @@ mod tests {
     }
 
     fn parse(xml: &str, config: &InnerCipherConfig) -> Result<Database, ParseXmlError> {
-        parse_xml(xml.as_bytes(), &[], &mut *cipher(config))
+        parse_xml(xml.as_bytes(), &[], &mut *stream(config))
     }
 
     fn only_entry(db: &Database) -> &Entry {
@@ -330,7 +533,7 @@ mod tests {
             assert!(attachment(0).is_protected());
             assert_eq!(attachment(0).get(), b"attachment");
             assert!(attachment(1).is_protected());
-            assert!(attachment(1).get().is_empty());
+            assert!(attachment(1).is_empty());
 
             let entry = only_entry(&db);
             assert_eq!(entry.override_url, Some(base64("url")));
@@ -356,7 +559,7 @@ mod tests {
         let config = InnerCipherConfig::ChaCha20;
         let xml = encrypt(&xml, &config);
         let (document, values) =
-            unprotect_xml(xml.as_bytes(), &mut *cipher(&config), &Cancel::never()).unwrap();
+            unprotect_xml(xml.as_bytes(), &mut *stream(&config), &Cancel::never()).unwrap();
         let document = std::str::from_utf8(&document).unwrap();
 
         // The pass found and decrypted them all: three for the database's protected types.
@@ -451,15 +654,27 @@ mod tests {
         let mut second = ProtectedValues::new().unwrap();
         first.enter(&BytesStart::new("String"));
         second.enter(&BytesStart::new("String"));
-        first.defer(&BytesStart::new("Value"), 0..0, b"one".to_vec().into());
-        second.defer(&BytesStart::new("Value"), 0..0, b"two".to_vec().into());
+        first
+            .defer(
+                &BytesStart::new("Value"),
+                0..0,
+                SealedValue::seal(b"one").unwrap(),
+            )
+            .unwrap();
+        second
+            .defer(
+                &BytesStart::new("Value"),
+                0..0,
+                SealedValue::seal(b"two").unwrap(),
+            )
+            .unwrap();
         let token = first.replacements[0].1.clone();
         let other = second.replacements[0].1.clone();
 
         assert_ne!(token, other);
         assert!(first.take(&other).is_none());
         assert!(first.take(&format!("{}9", token)).is_none());
-        assert_eq!(first.take(&token).unwrap().as_slice(), b"one");
+        assert_eq!(first.take(&token).unwrap().reveal().unwrap().expose(), b"one");
         assert!(first.take(&token).is_none());
     }
 
@@ -496,7 +711,7 @@ mod tests {
             b"ok \xe2\x82",
             b"\xf0\x9f\x98\x80\xc3",
         ] {
-            let value = base64_engine::STANDARD.encode(cipher(&config).decrypt(bytes).unwrap());
+            let value = base64_engine::STANDARD.encode(stream(&config).decrypt(bytes).unwrap());
             let db = parse(&string(&value), &config).unwrap();
             assert_eq!(
                 only_entry(&db).get("A"),
@@ -520,7 +735,7 @@ mod tests {
                 ),
             );
             let xml = encrypt(&xml, &config);
-            let (document, _) = unprotect_xml(xml.as_bytes(), &mut *cipher(&config), &Cancel::never()).unwrap();
+            let (document, _) = unprotect_xml(xml.as_bytes(), &mut *stream(&config), &Cancel::never()).unwrap();
             assert_ne!(document.len(), xml.len());
             assert_eq!(document.capacity(), document.len());
         }
@@ -543,7 +758,7 @@ mod tests {
         for config in &CIPHERS {
             let xml = encrypt(&xml, config);
             let (document, values) =
-                unprotect_xml(xml.as_bytes(), &mut *cipher(config), &Cancel::never()).unwrap();
+                unprotect_xml(xml.as_bytes(), &mut *stream(config), &Cancel::never()).unwrap();
             assert_eq!(document.capacity(), document.len());
             assert_eq!(values.values.len(), 3);
             assert!(values.open_elements.is_empty());
@@ -568,12 +783,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn lossy_text_does_not_reallocate() {
-        let text = into_string_lossy(vec![0xff; 100].into());
-        assert_eq!(text, "\u{fffd}".repeat(100));
-        assert_eq!(text.capacity(), 300);
     }
 }

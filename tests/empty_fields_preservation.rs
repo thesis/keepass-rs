@@ -6,6 +6,8 @@
 #![cfg(feature = "save_kdbx4")]
 
 mod common;
+#[cfg(feature = "sealed")]
+use common::upstream_names::*;
 
 use crate::common::{demo_password, save_then_open};
 use keepass::{db::fields, Database, DatabaseKey};

@@ -8,10 +8,13 @@ license = "MIT"
 publish = false
 
 [dependencies]
-chacha20 = "0.10"
+# The `zeroize` features are for `keepass` too, which uses the same crates and
+# leaves them as upstream has them.
+chacha20 = { version = "0.10", features = ["zeroize"] }
+cipher = { version = "0.5", features = ["zeroize"] }
 getrandom = "0.4"
-salsa20 = "0.11"
-sha2 = "0.11"
+salsa20 = { version = "0.11", features = ["zeroize"] }
+sha2 = { version = "0.11", features = ["zeroize"] }
 # 0.2.3 is the first release whose strict policy checks every protection.
 shrouded = "0.2.3"
 thiserror = "2"

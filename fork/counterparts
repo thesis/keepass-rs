@@ -1,0 +1,26 @@
+# Upstream's files that the fork has code of its own for, with the feature
+# `sealed`. A change in one does not reach the fork's code by a merge.
+#
+#   <hash>  <upstream's file>  <the fork's code>
+#
+# The hash is that of upstream's file, as last read, in the commit that
+# fork/upstream-base names: `git rev-parse <base>:<file>`. It is not that of
+# the file in this branch. fork/check-counterparts.sh fails when they differ.
+# Read upstream's change before you put a new hash here. See FORK.md.
+
+2f87b1304cfe862addc9a3156f4565a20904b46b  src/format/kdbx4/parse.rs         src/format/kdbx4/sealed.rs src/format/kdbx4/payload.rs
+7418900893370ae78f968cc81943ae5986973f28  src/format/kdbx4/dump.rs          src/format/kdbx4/sealed.rs
+56cd3b85af08c9543ce681a7424dcb80169fc971  src/format/hmac_block_stream.rs   src/format/kdbx4/payload.rs
+9ef4fa4c1bd72cc553cc0c7c715e1cd9f022e0e2  src/compression.rs                src/format/kdbx4/payload.rs
+77fe326ff13324a295677f1a0d6ca25f4e015d7b  src/crypt/ciphers.rs              sealed/src/value.rs src/format/kdbx4/payload.rs
+b46f65e86c24209fbd2847589a8fae0fb02c692e  src/config.rs                     src/sealed/mod.rs
+1118a8849089118ba6a90d9dc236bb6e1cdbb3ed  src/db/open.rs                    src/sealed/database.rs
+6dc4264cc3f2286b3a5bd3c3b59f4cf4904d54be  src/db/save.rs                    src/sealed/database.rs
+65203f0d4f47e82653eaa624abeff4c130fbb4b7  src/db/types/value.rs             src/sealed/value.rs src/sealed/revealed.rs
+27a81db1e4292eaca1909d1055a20a662d6b3834  src/db/types/entry.rs             src/sealed/accessors.rs
+6d2ca229ef18a172e734ff9dc984105deecd1982  src/db/types/group.rs             src/sealed/accessors.rs
+0b550edd97a9190bef22568f7d0612ba08867bc0  src/db/otp.rs                     src/sealed/accessors.rs
+6da3a7fe161b82dd55660b79549d10b21f2cdaec  src/format/xml_db/mod.rs          src/format/xml_db/deferred.rs
+828645efb0a39b38af11c8864e277f9c68149db8  src/format/xml_db/protected.rs    src/format/xml_db/deferred.rs
+97b902ddb8e74ee92ea5ec413ab9c788876fe9e4  src/format/xml_db/entry.rs        src/format/xml_db/deferred.rs
+9d357742e7fedcc7df64fefeea9a8ed3eed8140a  src/format/xml_db/meta.rs         src/format/xml_db/deferred.rs

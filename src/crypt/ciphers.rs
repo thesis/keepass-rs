@@ -1,20 +1,15 @@
+use std::convert::TryInto;
+
 use aes::Aes256;
 #[cfg(feature = "save_kdbx4")]
 use cipher::BlockModeEncrypt;
-use cipher::{
-    block_padding::{Padding, Pkcs7},
-    consts::U16,
-    BlockModeDecrypt,
-};
+use cipher::{block_padding::Pkcs7, BlockModeDecrypt};
 use hybrid_array::Array as GenericArray;
 use salsa20::{
     cipher::{KeyIvInit, StreamCipher},
     Salsa20,
 };
-use zeroize::{Zeroize, Zeroizing};
 
-use crate::cancel::{Cancel, Cancelled, CHUNK};
-use crate::config::OuterCipherConfig;
 use crate::crypt::{calculate_sha256, CryptographyError};
 
 pub(crate) trait Cipher {
@@ -136,7 +131,7 @@ pub(crate) struct Salsa20Cipher {
 
 impl Salsa20Cipher {
     pub(crate) fn new(key: &[u8]) -> Result<Self, CryptographyError> {
-        let key = Zeroizing::new(calculate_sha256(&[key]));
+        let key = calculate_sha256(&[key]);
         let iv = GenericArray::from([0xE8, 0x30, 0x09, 0x4B, 0x97, 0x20, 0x5D, 0x2A]);
 
         Ok(Salsa20Cipher {
@@ -178,11 +173,18 @@ impl ChaCha20Cipher {
     /// Create as an inner cipher by splitting up a SHA512 hash
     #[allow(clippy::indexing_slicing)] // Slicing is safe because SHA512 output is always 64 bytes
     pub(crate) fn new(key: &[u8]) -> Result<Self, CryptographyError> {
-        let mut hash = crate::crypt::calculate_sha512(&[key]);
-        let cipher = chacha20::ChaCha20::new_from_slices(&hash[0..32], &hash[32..44]);
-        hash.as_mut_slice().zeroize();
+        let iv = crate::crypt::calculate_sha512(&[key]);
 
-        Ok(ChaCha20Cipher { cipher: cipher? })
+        let key = iv[0..32]
+            .try_into()
+            .map_err(|_| CryptographyError::InvalidLength(cipher::InvalidLength))?;
+        let nonce = iv[32..44]
+            .try_into()
+            .map_err(|_| CryptographyError::InvalidLength(cipher::InvalidLength))?;
+
+        Ok(ChaCha20Cipher {
+            cipher: chacha20::ChaCha20::new(&key, &nonce),
+        })
     }
 
     /// Create as an outer cipher by separately-specified key and iv
@@ -240,90 +242,5 @@ impl Cipher for PlainCipher {
     #[cfg(feature = "save_kdbx4")]
     fn key_size() -> usize {
         1
-    }
-}
-
-/// Why an in-place decryption stopped.
-pub(crate) enum InPlaceDecryptError {
-    Cryptography(CryptographyError),
-    Cancelled,
-}
-
-impl From<CryptographyError> for InPlaceDecryptError {
-    fn from(e: CryptographyError) -> Self {
-        InPlaceDecryptError::Cryptography(e)
-    }
-}
-
-impl From<Cancelled> for InPlaceDecryptError {
-    fn from(_: Cancelled) -> Self {
-        InPlaceDecryptError::Cancelled
-    }
-}
-
-/// Decrypts `buf` in place with an outer cipher, as [`Cipher::decrypt`]
-/// does for the whole buffer at once, and returns the plaintext's length
-/// (the CBC ciphers strip their PKCS #7 padding). It consults `cancel`
-/// before each [`CHUNK`] it decrypts.
-pub(crate) fn decrypt_outer_in_place(
-    config: &OuterCipherConfig,
-    key: &[u8],
-    iv: &[u8],
-    buf: &mut [u8],
-    cancel: &Cancel<'_>,
-) -> Result<usize, InPlaceDecryptError> {
-    match config {
-        OuterCipherConfig::AES256 => cbc_decrypt_in_place(
-            Aes256CbcDecryptor::new_from_slices(key, iv).map_err(CryptographyError::from)?,
-            buf,
-            cancel,
-        ),
-        OuterCipherConfig::Twofish => cbc_decrypt_in_place(
-            TwofishCbcDecryptor::new_from_slices(key, iv).map_err(CryptographyError::from)?,
-            buf,
-            cancel,
-        ),
-        OuterCipherConfig::ChaCha20 => {
-            let mut cipher = chacha20::ChaCha20::new_from_slices(key, iv).map_err(CryptographyError::from)?;
-            for piece in buf.chunks_mut(CHUNK) {
-                cancel.checkpoint()?;
-                cipher.apply_keystream(piece);
-            }
-            Ok(buf.len())
-        }
-    }
-}
-
-fn cbc_decrypt_in_place<D: BlockModeDecrypt<BlockSize = U16>>(
-    mut mode: D,
-    buf: &mut [u8],
-    cancel: &Cancel<'_>,
-) -> Result<usize, InPlaceDecryptError> {
-    let (blocks, tail) = GenericArray::<u8, U16>::slice_as_chunks_mut(buf);
-    if !tail.is_empty() {
-        return Err(CryptographyError::InvalidPadding(cipher::block_padding::Error).into());
-    }
-    for piece in blocks.chunks_mut(CHUNK / 16) {
-        cancel.checkpoint()?;
-        mode.decrypt_blocks(piece);
-    }
-    let len = Pkcs7::unpad_blocks(blocks)
-        .map_err(CryptographyError::from)?
-        .len();
-    Ok(len)
-}
-
-#[cfg(test)]
-mod tests {
-    /// The crates zero this state on drop only with their `zeroize` features, which Cargo.toml turns
-    /// on. Without one of them, this does not compile.
-    #[test]
-    fn inner_cipher_state_is_zeroed_on_drop() {
-        fn zeroed_on_drop<T: zeroize::ZeroizeOnDrop>() {}
-        zeroed_on_drop::<salsa20::Salsa20>();
-        zeroed_on_drop::<chacha20::ChaCha20>();
-        // These hash the inner stream key into the cipher's key.
-        zeroed_on_drop::<sha2::Sha256>();
-        zeroed_on_drop::<sha2::Sha512>();
     }
 }

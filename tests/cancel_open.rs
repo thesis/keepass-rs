@@ -5,7 +5,7 @@
 //! before. Stopping the open at every point it consults `proceed` runs in
 //! `src/cancel.rs` with a small step; the run at the real step is ignored
 //! here, for release builds.
-#![cfg(feature = "save_kdbx4")]
+#![cfg(all(feature = "sealed", feature = "save_kdbx4"))]
 
 use std::cell::Cell;
 
@@ -46,13 +46,13 @@ fn saved(
         let mut entry = root.add_entry();
         entry.edit(|e| {
             e.set_unprotected(fields::TITLE, format!("entry {n}"));
-            e.set_protected(fields::PASSWORD, format!("secret {n}"));
+            e.protect(fields::PASSWORD, format!("secret {n}")).unwrap();
         });
         entry.edit_tracking(|e| e.set_unprotected(fields::URL, "https://example.com"));
     }
     db.root_mut()
         .add_entry()
-        .add_attachment("blob.bin", Value::protected(incompressible(attachment)));
+        .add_attachment("blob.bin", Value::seal(incompressible(attachment)).unwrap());
 
     let mut bytes = Vec::new();
     let captured = db

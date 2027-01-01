@@ -4,6 +4,8 @@
 #![allow(clippy::indexing_slicing, clippy::expect_used, clippy::unwrap_used)]
 
 mod common;
+#[cfg(feature = "sealed")]
+use common::upstream_names::*;
 
 use common::{baseline_combo, round_trip_combos, Combo};
 use keepass::{db::Value, Database};
